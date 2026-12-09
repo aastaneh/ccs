@@ -3,7 +3,7 @@
 Keep all your [Claude Code](https://claude.com/claude-code) sessions in one tmux session, one window per project, and see at a glance which ones are waiting for you.
 
 ```
-[claude] 0:bodhi ✓  1:cm-ansible …  2:ravenetes ●  3:opsreportcard ✓  4:api ✓
+[claude] 0:webapp ✓  1:infra …  2:api ●  3:docs ✓  4:cli ✓
 ```
 
 If you run Claude Code in a lot of projects at once, you end up with a dozen terminal windows scattered across your desktop, and you have to check each one to find out whether it's working, finished or stuck on a permission prompt. `ccs` replaces those windows with:

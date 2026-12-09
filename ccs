@@ -235,7 +235,7 @@ cmd_attach() {
 cmd_done() {
   local target="${1:-}" key wid
   if [[ -z "$target" ]]; then
-    [[ -n "${TMUX_PANE:-}" ]] || die "not inside tmux — give a window name, e.g. ccs done bodhi"
+    [[ -n "${TMUX_PANE:-}" ]] || die "not inside tmux — give a window name, e.g. ccs done webapp"
     target="$TMUX_PANE"
   elif [[ "$target" != @* && "$target" != %* ]]; then
     target="=$SESSION:=$target"
