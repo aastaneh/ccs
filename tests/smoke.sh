@@ -48,6 +48,44 @@ tmux kill-server; sleep 0.5
 check "restore reopens windows after the server dies" test "$(windows)" = 2
 check "restore is idempotent" bash -c "'$CCS' restore | grep -q 'nothing to restore'"
 
+# --- missing or too-old dependencies ------------------------------------------
+
+# PATH with every directory that holds $1 replaced by a copy without it.
+path_without() {
+  local tool="$1" dir out="$T/without-$1" newpath=""
+  IFS=: read -ra dirs <<<"$PATH"
+  for dir in "${dirs[@]}"; do
+    if [[ -e "$dir/$tool" ]]; then
+      mkdir -p "$out$dir"
+      for f in "$dir"/*; do [[ "${f##*/}" == "$tool" ]] || ln -sf "$f" "$out$dir/"; done
+      newpath+=":$out$dir"
+    else
+      newpath+=":$dir"
+    fi
+  done
+  printf '%s' "${newpath#:}"
+}
+
+out="$(PATH="$(path_without tmux)" "$CCS" ls 2>&1)"
+check "missing tmux gives a clear message" grep -q "ccs needs tmux" <<<"$out"
+
+mkdir -p "$T/oldtmux"
+# shellcheck disable=SC2016  # $1 and $@ belong to the generated script
+printf '#!/bin/sh\n[ "$1" = -V ] && { echo "tmux 3.1"; exit 0; }\nexec "%s" "$@"\n' "$(command -v tmux)" >"$T/oldtmux/tmux"
+chmod +x "$T/oldtmux/tmux"
+out="$(PATH="$T/oldtmux:$PATH" "$CCS" ls 2>&1)"
+check "tmux older than 3.2 is refused" grep -q "needs tmux 3.2 or later (found: tmux 3.1)" <<<"$out"
+
+mkdir -p "$T/home/.claude"; echo '{"model":"x"}' >"$T/home/.claude/settings.json"
+out="$(HOME="$T/home" PATH="$(path_without jq)" "$CCS" install --bin-dir "$T/home/bin" 2>&1)"; rc=$?
+check "install refuses without jq" test "$rc" -ne 0
+check "install without jq names the problem" grep -q "ccs needs jq" <<<"$out"
+check "install without jq leaves settings alone" test "$(cat "$T/home/.claude/settings.json")" = '{"model":"x"}'
+
+out="$(HOME="$T/home" PATH="$(path_without jq)" "$CCS" doctor 2>&1)"; rc=$?
+check "doctor fails when jq is missing" test "$rc" -ne 0
+check "doctor reports the missing jq" grep -q "FAIL.*jq not found" <<<"$out"
+
 echo
 if (( fails )); then echo "$fails check(s) failed"; exit 1; fi
 echo "all checks passed"

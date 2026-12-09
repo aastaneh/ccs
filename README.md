@@ -17,11 +17,13 @@ It's a single bash script of about 500 lines on top of tmux, fzf and jq. It does
 ## Requirements
 
 - tmux 3.2 or later
-- bash 4 or later, `flock` (from util-linux), [fzf](https://github.com/junegunn/fzf) and [jq](https://jqlang.github.io/jq/)
+- bash 4 or later, [jq](https://jqlang.github.io/jq/) and `flock` (from util-linux)
 - Claude Code
-- Optional: git, for showing branches in the picker
+- Optional: [fzf](https://github.com/junegunn/fzf) for the picker, and git for showing branches in it
 
-It's developed on Linux, but nothing in it is Linux-specific.
+Tested with tmux 3.4, 3.5 and 3.6. It's developed on Linux, but nothing in it is Linux-specific.
+
+Each command checks for what it needs and tells you what's missing, and `ccs install` won't install the hooks without tmux, jq and flock. Run `ccs doctor` to check everything at once.
 
 ## Install
 
@@ -84,6 +86,7 @@ This removes the `ccs` hooks (keeping all your other settings and hooks, and sav
 | `ccs migrate [-n] [PID...]` | Move those sessions into tmux, resuming each one's exact conversation |
 | `ccs install [-n] [--bin-dir DIR]` | Link `ccs` onto your PATH and add the hooks (see [Install](#install)) |
 | `ccs uninstall [-n] [--purge]` | Remove the link and hooks |
+| `ccs doctor` | Check dependencies and their versions, the hooks, and the session and restore list (see [Troubleshooting](#troubleshooting)) |
 
 Inside tmux, `prefix + g` opens the picker in a popup.
 
@@ -164,6 +167,33 @@ To see exactly what's applied, look at `tmux_conf()` in the script. To use your 
 | `CCS_STATE_DIR` | `~/.local/state/ccs` | Where the restore list is kept |
 | `CCS_TMUX_CONF` | (built in) | tmux settings to load when creating the session: a file path, or `none` |
 | `CCS_DEBUG_LOG` | (unset) | If set to a file, the hooks log every payload Claude Code sends them |
+
+## Troubleshooting
+
+Start with `ccs doctor`:
+
+```
+dependencies
+  ok    tmux 3.6
+  ok    jq-1.8.1
+  ok    flock
+  ok    fzf 0.67.0
+  ok    git version 2.53.0
+  ok    claude 2.1.341 (Claude Code)
+install
+  ok    ccs on PATH: /home/you/.local/bin/ccs
+  ok    hooks: all 7 in /home/you/.claude/settings.json
+  ok    hooks run /home/you/.local/bin/ccs
+state
+  ok    tmux session 'claude': 5 windows
+  ok    restore list: /home/you/.local/state/ccs/sessions.tsv (5 windows)
+
+everything looks good
+```
+
+It exits with an error if anything is broken, and tells you how to fix most problems. It also points out windows in the `claude` session that weren't opened by `ccs`, since those won't come back after a reboot.
+
+If the status markers or restore don't behave as you expect, set `CCS_DEBUG_LOG` to a file and restart a Claude session to see exactly what the hooks receive.
 
 ## Limitations
 

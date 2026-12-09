@@ -15,6 +15,7 @@
 #   ccs migrate [-n] [PID...]  move orphans into tmux, resuming their exact conversation (-n: dry run)
 #   ccs install [-n] [--bin-dir DIR]   link ccs onto PATH and add Claude Code hooks
 #   ccs uninstall [-n] [--purge]       remove the link and hooks
+#   ccs doctor       check dependencies, hooks and state
 #   ccs hook STATE   internal: called by Claude Code hooks to set window status
 #
 # "Done" = the window is gone on purpose: you quit Claude (/exit, Ctrl-D), pressed
@@ -30,6 +31,28 @@ STATE_DIR="${CCS_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ccs}"
 REG="$STATE_DIR/sessions.tsv"   # key <TAB> window name <TAB> dir <TAB> claude session id
 
 die() { echo "ccs: $*" >&2; exit 1; }
+
+# need CMD...: stop with a clear message if a required command is missing.
+need() {
+  local c
+  for c in "$@"; do
+    command -v "$c" >/dev/null 2>&1 || die "ccs needs $c- install it with your package manager"
+  done
+}
+
+TMUX_MIN_MAJOR=3 TMUX_MIN_MINOR=2
+# True if tmux is new enough, or its version can't be parsed (e.g. a dev build).
+tmux_version_ok() {
+  local v; v="$(tmux -V 2>/dev/null)"; v="${v#tmux }"; v="${v#next-}"
+  [[ "$v" =~ ^([0-9]+)\.([0-9]+) ]] || return 0
+  (( BASH_REMATCH[1] > TMUX_MIN_MAJOR ||
+     (BASH_REMATCH[1] == TMUX_MIN_MAJOR && BASH_REMATCH[2] >= TMUX_MIN_MINOR) ))
+}
+
+need_tmux() {
+  need tmux
+  tmux_version_ok || die "ccs needs tmux $TMUX_MIN_MAJOR.$TMUX_MIN_MINOR or later (found: $(tmux -V))"
+}
 
 has_session() { tmux has-session -t "=$SESSION" 2>/dev/null; }
 
@@ -223,7 +246,6 @@ cmd_ls() {
 }
 
 cmd_pick() {
-  command -v fzf >/dev/null || die "fzf not installed"
   has_session || die "no '$SESSION' session yet- run: ccs [dir]"
   local sel
   # Search only name, branch and path (not the status text). With an empty
@@ -472,9 +494,12 @@ cmd_install() {
       *)            die "install: unknown option $1" ;;
     esac; shift
   done
-  local link="$bin/ccs" missing=()
-  for dep in tmux jq fzf flock; do command -v "$dep" >/dev/null || missing+=("$dep"); done
-  (( ${#missing[@]} == 0 )) || echo "warning: missing dependencies: ${missing[*]}"
+  local link="$bin/ccs" dep
+  # Without these the hooks would install fine but silently record nothing.
+  need_tmux; need jq flock
+  for dep in fzf git; do
+    command -v "$dep" >/dev/null || echo "note    $dep not found (optional: $([[ $dep == fzf ]] && echo 'the picker' || echo 'branch names in the picker'))"
+  done
 
   # 1. link onto PATH
   if [[ "$(readlink -f "$link" 2>/dev/null)" == "$SELF" ]]; then
@@ -541,23 +566,84 @@ cmd_uninstall() {
   (( dry )) || echo "done. Your tmux session and Claude conversations are untouched."
 }
 
+# ccs doctor: report on everything ccs depends on. Exits 1 if something is broken.
+cmd_doctor() {
+  local problems=0 v
+  ok()   { printf '  \e[32mok\e[0m    %s\n' "$*"; }
+  note() { printf '  \e[33mnote\e[0m  %s\n' "$*"; }
+  bad()  { printf '  \e[31mFAIL\e[0m  %s\n' "$*"; problems=$((problems + 1)); }
+
+  echo "dependencies"
+  if command -v tmux >/dev/null; then
+    v="$(tmux -V)"
+    if tmux_version_ok; then ok "$v"; else bad "$v (needs $TMUX_MIN_MAJOR.$TMUX_MIN_MINOR or later)"; fi
+  else bad "tmux not found"; fi
+  if command -v jq >/dev/null; then ok "$(jq --version)"; else bad "jq not found (needed by the hooks, restore and install)"; fi
+  if command -v flock >/dev/null; then ok "flock"; else bad "flock not found (needed for the restore list; it's in util-linux)"; fi
+  if command -v fzf >/dev/null; then ok "fzf $(fzf --version | cut -d' ' -f1)"; else note "fzf not found (optional: the picker)"; fi
+  if command -v git >/dev/null; then ok "$(git --version)"; else note "git not found (optional: branch names in the picker)"; fi
+  local cbin="${CLAUDE_BIN%% *}"
+  if command -v "$cbin" >/dev/null; then ok "$cbin $("$cbin" --version 2>/dev/null | head -1)"; else bad "$cbin not found (Claude Code)"; fi
+
+  echo "install"
+  local onpath; onpath="$(command -v ccs 2>/dev/null || true)"
+  if [[ -z "$onpath" ]]; then note "ccs is not on your PATH (run: $SELF install)"
+  elif [[ "$(readlink -f "$onpath")" == "$SELF" ]]; then ok "ccs on PATH: $onpath"
+  else note "ccs on PATH is a different copy: $onpath -> $(readlink -f "$onpath")"; fi
+
+  local events=(SessionStart UserPromptSubmit PostToolUse PreToolUse Notification Stop SessionEnd) e found=0 missing=() cmds
+  if [[ ! -f "$CLAUDE_SETTINGS" ]]; then bad "no $CLAUDE_SETTINGS (run: ccs install)"
+  elif ! command -v jq >/dev/null; then note "can't check hooks without jq"
+  else
+    for e in "${events[@]}"; do
+      if jq -e --arg e "$e" '[.hooks[$e][]?.hooks[]?.command // empty | select(test("(^|/)ccs hook( |$)"))] | length > 0' \
+           "$CLAUDE_SETTINGS" >/dev/null 2>&1; then found=$((found + 1)); else missing+=("$e"); fi
+    done
+    if (( found == ${#events[@]} )); then ok "hooks: all ${#events[@]} in $CLAUDE_SETTINGS"
+    elif (( found == 0 )); then bad "hooks: none in $CLAUDE_SETTINGS (run: ccs install)"
+    else bad "hooks: missing ${missing[*]} (run: ccs install)"; fi
+    cmds="$(jq -r '[.hooks[]?[]?.hooks[]?.command // empty | select(test("(^|/)ccs hook( |$)")) | sub(" hook .*$"; "")] | unique[]' "$CLAUDE_SETTINGS" 2>/dev/null)"
+    while IFS= read -r v; do
+      [[ -n "$v" ]] || continue
+      if [[ -x "${v/#\~/$HOME}" ]] || command -v "$v" >/dev/null; then ok "hooks run $v"
+      else bad "hooks run $v, which doesn't exist (run: ccs install)"; fi
+    done <<<"$cmds"
+  fi
+
+  echo "state"
+  if command -v tmux >/dev/null && has_session; then
+    ok "tmux session '$SESSION': $(tmux list-windows -t "=$SESSION" | wc -l | tr -d ' ') windows"
+    local stray
+    stray="$(tmux list-windows -t "=$SESSION" -F "$(tfmt '#{@ccs_path}' '#{window_index}:#{window_name}' '#{pane_current_path}')" | tsplit |
+             awk -F'\x1f' '$1 == "" { printf "%s%s (in %s)", sep, $2, $3; sep = ", " }')"
+    [[ -z "$stray" ]] || note "not opened by ccs, so not restored after a reboot: $stray. To fix: quit Claude there and run ccs in that directory"
+  else note "no tmux session '$SESSION' right now"; fi
+  if [[ -s "$REG" ]]; then ok "restore list: $REG ($(wc -l <"$REG" | tr -d ' ') windows)"
+  else note "restore list is empty ($REG)"; fi
+
+  echo
+  if (( problems )); then echo "$problems problem(s) found"; return 1; fi
+  echo "everything looks good"
+}
+
 if [[ "${1:-}" == -d ]]; then CCS_DETACHED=1; shift; fi
 case "${1:-}" in
-  ""|.)        cmd_open 0 "$PWD" ;;
-  new)         shift; [[ "${1:-}" == -d ]] && { CCS_DETACHED=1; shift; }; cmd_open 1 "${1:-$PWD}" ;;
-  pick|p)      cmd_pick ;;
-  ls|list)     cmd_ls ;;
-  attach|a)    cmd_attach ;;
-  done)        shift; cmd_done "${1:-}" ;;
-  restore)     shift; cmd_restore "$@" ;;
-  save)        cmd_save ;;
-  orphans)     cmd_orphans ;;
-  migrate)     shift; cmd_migrate "$@" ;;
+  ""|.)        need_tmux; cmd_open 0 "$PWD" ;;
+  new)         need_tmux; shift; [[ "${1:-}" == -d ]] && { CCS_DETACHED=1; shift; }; cmd_open 1 "${1:-$PWD}" ;;
+  pick|p)      need_tmux; need fzf; cmd_pick ;;
+  ls|list)     need_tmux; cmd_ls ;;
+  attach|a)    need_tmux; need flock; cmd_attach ;;
+  done)        need_tmux; need flock; shift; cmd_done "${1:-}" ;;
+  restore)     need_tmux; need flock; shift; cmd_restore "$@" ;;
+  save)        need_tmux; need jq flock; cmd_save ;;
+  orphans)     need jq pgrep; cmd_orphans ;;
+  migrate)     need_tmux; need jq flock pgrep; shift; cmd_migrate "$@" ;;
+  doctor)      cmd_doctor ;;
   install)     shift; cmd_install "$@" ;;
-  uninstall)   shift; cmd_uninstall "$@" ;;
+  uninstall)   need jq; shift; cmd_uninstall "$@" ;;
   hook)        shift; cmd_hook "${1:-}" ;;
   __rows)      list_rows ;;
   __preview)   shift; cmd_preview "$@" ;;
-  -h|--help|help) sed -n '2,22p' "$SELF" | sed 's/^# \{0,1\}//' ;;
-  *)           if [[ -d "$1" ]]; then cmd_open 0 "$1"; else die "unknown command or directory: $1"; fi ;;
+  -h|--help|help) sed -n '2,23p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  *)           if [[ -d "$1" ]]; then need_tmux; cmd_open 0 "$1"; else die "unknown command or directory: $1"; fi ;;
 esac
