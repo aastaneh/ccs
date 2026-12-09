@@ -1,0 +1,393 @@
+#!/usr/bin/env bash
+# ccs — Claude Code Sessions: one tmux session ("claude"), one window per project.
+#
+#   ccs [dir]        open (or jump to) the Claude window for dir (default: $PWD)
+#   ccs new [dir]    open an additional, fresh Claude window for dir
+#   ccs pick         fzf picker over all Claude windows (waiting ones first)
+#   ccs ls           list Claude windows
+#   ccs attach       attach to the claude session (picker if already inside tmux)
+#   ccs done [WIN]   close a window and drop it from restore (default: current window)
+#   ccs restore [-n] reopen windows that were open before a reboot/crash (-n: dry run)
+#   ccs save         record every open window's conversation for restore
+#   ccs orphans      list Claude processes running outside tmux
+#   ccs migrate [-n] [PID...]  move orphans into tmux, resuming their exact conversation (-n: dry run)
+#   ccs i3           focus the ccs terminal window in i3, or launch one (restoring if needed)
+#   ccs hook STATE   internal: called by Claude Code hooks to set window status
+#
+# "Done" = the window is gone on purpose: you quit Claude (/exit, Ctrl-D), pressed
+# Ctrl-x in the picker, or ran `ccs done`. Everything else (reboot, crash, tmux
+# server killed) leaves the window in the restore list.
+
+set -euo pipefail
+
+SESSION="${CCS_SESSION:-claude}"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+CCS_DIR="$(dirname "$SELF")"
+CLAUDE_BIN="${CCS_CLAUDE:-claude}"
+STATE_DIR="${CCS_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ccs}"
+REG="$STATE_DIR/sessions.tsv"   # key <TAB> window name <TAB> dir <TAB> claude session id
+
+die() { echo "ccs: $*" >&2; exit 1; }
+
+has_session() { tmux has-session -t "=$SESSION" 2>/dev/null; }
+
+new_key() { printf 'k%s%04d' "$(date +%s%N)" "$((RANDOM % 10000))"; }
+
+# ---------------------------------------------------------------- registry ---
+
+# Run "$@" while holding the registry lock.
+with_reg_lock() {
+  mkdir -p "$STATE_DIR"; touch "$REG"
+  ( flock -w 3 9 || exit 0; "$@" ) 9>"$REG.lock"
+}
+
+_reg_put() {   # key name dir sid
+  local tmp="$REG.tmp.$$"
+  awk -F'\t' -v k="$1" '$1 != k' "$REG" >"$tmp"
+  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >>"$tmp"
+  mv -f "$tmp" "$REG"
+}
+_reg_del() {   # key
+  local tmp="$REG.tmp.$$"
+  awk -F'\t' -v k="$1" '$1 != k' "$REG" >"$tmp"; mv -f "$tmp" "$REG"
+}
+_reg_prune() { # drop entries whose window no longer exists (only while the server is up)
+  has_session || return 0
+  local live tmp="$REG.tmp.$$"
+  live="$(tmux list-windows -t "=$SESSION" -F '#{@ccs_key}' 2>/dev/null)" || return 0
+  awk -F'\t' 'NR == FNR { if ($0 != "") live[$0] = 1; next } ($1 in live)' \
+    <(printf '%s\n' "$live") "$REG" >"$tmp"
+  mv -f "$tmp" "$REG"
+}
+reg_put()   { with_reg_lock _reg_put "$@"; }
+reg_del()   { with_reg_lock _reg_del "$@"; }
+reg_prune() { with_reg_lock _reg_prune; }
+
+# Record window $1 (id or pane target) in the registry, if it knows its session.
+reg_put_window() {
+  local t="$1" key name dir sid
+  IFS=$'\x1f' read -r key name dir sid < <(tmux display-message -p -t "$t" \
+    "#{@ccs_key}"$'\x1f'"#{window_name}"$'\x1f'"#{@ccs_path}"$'\x1f'"#{@ccs_session}") || return 0
+  [[ -n "$key" && -n "$dir" && -n "$sid" ]] || return 0
+  reg_put "$key" "$name" "$dir" "$sid"
+}
+
+# ----------------------------------------------------------------- windows ---
+
+# Claude stores history in ~/.claude/projects/<path with non-alnum chars -> '-'>
+has_history() {
+  local enc; enc="$(printf '%s' "$1" | sed 's/[^a-zA-Z0-9]/-/g')"
+  compgen -G "$HOME/.claude/projects/$enc/*.jsonl" >/dev/null
+}
+
+# Print window id of the first window whose @ccs_path equals $1.
+find_window() {
+  has_session || return 1
+  tmux list-windows -t "=$SESSION" -F "#{window_id}	#{@ccs_path}" |
+    awk -F'\t' -v p="$1" '$2 == p { print $1; found=1; exit } END { exit !found }'
+}
+
+# Unique window name based on $1 (a path or a preferred name).
+window_name() {
+  local base n=2 name
+  base="$(basename "$1" | tr ".:" "--")"; name="$base"
+  if has_session; then
+    while tmux list-windows -t "=$SESSION" -F '#{window_name}' | grep -qxF "$name"; do
+      name="$base-$n"; n=$((n + 1))
+    done
+  fi
+  printf '%s' "$name"
+}
+
+ensure_server_config() {
+  tmux source-file "$CCS_DIR/tmux.conf" 2>/dev/null || true
+}
+
+# create_window DIR FRESH(0|1) [CLAUDE_ARGS] [NAME] [KEY] -> prints window id
+create_window() {
+  local dir="$1" fresh="$2" args="${3:-}" name key="${5:-}" cmd wid
+  name="$(window_name "${4:-$dir}")"
+  [[ -n "$key" ]] || key="$(new_key)"
+  cmd="$CLAUDE_BIN"
+  if [[ -n "$args" ]]; then cmd="$CLAUDE_BIN $args"
+  elif [[ "$fresh" == 0 ]] && has_history "$dir"; then cmd="$CLAUDE_BIN --continue"; fi
+  # Clean quit closes the window; a crash leaves a shell so you can read the error.
+  local run="$cmd || { echo; echo '[claude exited with an error — run: $cmd]'; exec \"\${SHELL:-bash}\"; }"
+  if has_session; then
+    wid="$(tmux new-window -d -P -F '#{window_id}' -t "=$SESSION:" -n "$name" -c "$dir" "$run")"
+  else
+    wid="$(tmux new-session -d -P -F '#{window_id}' -s "$SESSION" -n "$name" -c "$dir" "$run")"
+    ensure_server_config
+  fi
+  tmux set-option -w -t "$wid" @ccs_path "$dir"
+  tmux set-option -w -t "$wid" @ccs_key "$key"
+  tmux set-option -w -t "$wid" @ccs_state "running"
+  tmux set-option -w -t "$wid" automatic-rename off
+  printf '%s' "$wid"
+}
+
+# Jump to a window: switch if inside tmux, otherwise attach.
+goto_window() {
+  local wid="$1"
+  tmux select-window -t "$wid"
+  if [[ -n "${TMUX:-}" ]]; then
+    tmux switch-client -t "$wid"
+  else
+    exec tmux attach-session -t "=$SESSION"
+  fi
+}
+
+cmd_open() {
+  local fresh="$1" dir="${2:-$PWD}" wid
+  dir="$(cd "$dir" 2>/dev/null && pwd -P)" || die "no such directory: ${2:-}"
+  if [[ "$fresh" == 0 ]] && wid="$(find_window "$dir")"; then
+    goto_window "$wid"
+  else
+    goto_window "$(create_window "$dir" "$fresh")"
+  fi
+}
+
+# Tab-separated: id, rank, activity, marker, name, branch, age, path
+# (sorted: waiting first, then most recently active)
+list_rows() {
+  has_session || return 0
+  local now; now="$(date +%s)"
+  tmux list-windows -t "=$SESSION" \
+    -F "#{window_id}"$'\x1f'"#{@ccs_state}"$'\x1f'"#{window_name}"$'\x1f'"#{@ccs_path}"$'\x1f'"#{window_activity}" |
+  while IFS=$'\x1f' read -r id state name path act; do
+    case "$state" in
+      waiting) rank=0; mark=$'\e[1;31m● waiting\e[0m' ;;
+      idle)    rank=1; mark=$'\e[32m✓ done   \e[0m' ;;
+      running) rank=2; mark=$'\e[33m… running\e[0m' ;;
+      *)       rank=3; mark='  -      ' ;;
+    esac
+    local age=$(( now - act )) ago
+    if   (( age < 60 ));    then ago="${age}s"
+    elif (( age < 3600 ));  then ago="$((age / 60))m"
+    elif (( age < 86400 )); then ago="$((age / 3600))h"
+    else                         ago="$((age / 86400))d"; fi
+    local branch=""
+    [[ -n "$path" ]] && branch="$(git -C "$path" branch --show-current 2>/dev/null || true)"
+    printf '%s\t%s\t%s\t%s\t%-22s\t%-8s\t%-5s\t%s\n' "$id" "$rank" "$act" "$mark" "$name" "${branch:--}" "$ago" "${path/#$HOME/\~}"
+  done | sort -t$'\t' -k2,2n -k3,3nr
+}
+
+cmd_ls() {
+  has_session || { echo "no '$SESSION' session"; return 0; }
+  list_rows | cut -f4-
+}
+
+cmd_pick() {
+  command -v fzf >/dev/null || die "fzf not installed"
+  has_session || die "no '$SESSION' session yet — run: ccs [dir]"
+  local sel
+  sel="$(list_rows | fzf --ansi --delimiter=$'\t' --with-nth=4.. --no-sort \
+          --header='enter: switch   ctrl-x: done (close window)   ctrl-r: refresh' \
+          --preview='tmux capture-pane -ep -t {1} | tail -n "$FZF_PREVIEW_LINES"' \
+          --preview-window='down,60%,border-top' \
+          --bind="ctrl-x:execute-silent($SELF done {1})+reload($SELF __rows)" \
+          --bind="ctrl-r:reload($SELF __rows)")" || return 0
+  goto_window "$(cut -f1 <<<"$sel")"
+}
+
+cmd_attach() {
+  if [[ -n "${TMUX:-}" ]]; then cmd_pick; return; fi
+  has_session || die "no '$SESSION' session yet — run: ccs [dir]"
+  exec tmux attach-session -t "=$SESSION"
+}
+
+# ccs done [WINDOW]: close the window for good (not restored after reboot).
+cmd_done() {
+  local target="${1:-}" key wid
+  if [[ -z "$target" ]]; then
+    [[ -n "${TMUX_PANE:-}" ]] || die "not inside tmux — give a window name, e.g. ccs done bodhi"
+    target="$TMUX_PANE"
+  elif [[ "$target" != @* && "$target" != %* ]]; then
+    target="=$SESSION:=$target"
+  fi
+  IFS=$'\x1f' read -r wid key < <(tmux display-message -p -t "$target" "#{window_id}"$'\x1f'"#{@ccs_key}" 2>/dev/null) ||
+    die "no such window: ${1:-}"
+  [[ -n "$key" ]] && reg_del "$key"
+  tmux kill-window -t "$wid"
+  [[ -n "$key" ]] && reg_del "$key"   # again, in case a hook re-added it while dying
+  return 0
+}
+
+# Called from Claude Code hooks. Must be fast and never fail loudly.
+# STATE: running | waiting | idle | clear | - (leave status alone)
+cmd_hook() {
+  local state="${1:-}" input sid="" event="" reason="" key path cur
+  input="$(cat 2>/dev/null || true)"
+  [[ -n "${CCS_DEBUG_LOG:-}" ]] && printf '%s %s %s\n' "$(date +%T)" "$state" "$input" >>"$CCS_DEBUG_LOG"
+  [[ -n "${TMUX_PANE:-}" ]] || exit 0
+  IFS=$'\x1f' read -r path key cur < <(tmux display-message -p -t "$TMUX_PANE" \
+    "#{@ccs_path}"$'\x1f'"#{@ccs_key}"$'\x1f'"#{@ccs_session}" 2>/dev/null) || exit 0
+  [[ -n "$path" ]] || exit 0    # not a ccs window
+  if [[ -z "$key" ]]; then key="$(new_key)"; tmux set-option -w -t "$TMUX_PANE" @ccs_key "$key" 2>/dev/null || true; fi
+
+  IFS=$'\x1f' read -r sid event reason < <(jq -r \
+    '[.session_id // "", .hook_event_name // "", .reason // ""] | join("\u001f")' <<<"$input" 2>/dev/null) || true
+
+  case "$state" in
+    clear) tmux set-option -w -u -t "$TMUX_PANE" @ccs_state 2>/dev/null || true ;;
+    -|"")  ;;
+    *)     tmux set-option -w -t "$TMUX_PANE" @ccs_state "$state" 2>/dev/null || true ;;
+  esac
+
+  if [[ "$event" == SessionEnd ]]; then
+    # Only a deliberate quit means "done". Reboots/kills arrive as other reasons.
+    case "$reason" in prompt_input_exit|logout) reg_del "$key" ;; esac
+  elif [[ -n "$sid" ]]; then
+    [[ "$sid" != "$cur" ]] && tmux set-option -w -t "$TMUX_PANE" @ccs_session "$sid" 2>/dev/null
+    if [[ "$sid" != "$cur" || "$event" == Stop || "$event" == SessionStart ]]; then
+      reg_put_window "$TMUX_PANE"
+    fi
+    [[ "$event" == Stop ]] && reg_prune
+  fi
+  exit 0
+}
+
+# Claude PID running in a window's pane (child of the pane shell), if any.
+window_claude_pid() {
+  local ppid; ppid="$(tmux display-message -p -t "$1" '#{pane_pid}' 2>/dev/null)" || return 1
+  { [[ "$(ps -o comm= -p "$ppid" 2>/dev/null)" == claude ]] && echo "$ppid"; } ||
+    pgrep -P "$ppid" -x claude | head -1
+}
+
+# ccs save: record every open window's conversation (from ~/.claude/sessions/<pid>.json).
+cmd_save() {
+  has_session || die "no '$SESSION' session"
+  local wid key path pid sid n=0
+  while IFS=$'\x1f' read -r wid key path; do
+    [[ -n "$path" ]] || continue
+    if [[ -z "$key" ]]; then key="$(new_key)"; tmux set-option -w -t "$wid" @ccs_key "$key"; fi
+    pid="$(window_claude_pid "$wid" || true)"
+    sid="$([[ -n "$pid" ]] && session_field "$pid" sessionId || true)"
+    [[ -n "$sid" ]] && tmux set-option -w -t "$wid" @ccs_session "$sid"
+    reg_put_window "$wid"; n=$((n + 1))
+  done < <(tmux list-windows -t "=$SESSION" -F "#{window_id}"$'\x1f'"#{@ccs_key}"$'\x1f'"#{@ccs_path}")
+  reg_prune
+  echo "saved $(wc -l <"$REG") of $n windows to $REG"
+}
+
+# ccs restore [-n] [-q]: reopen registry entries that have no live window.
+cmd_restore() {
+  local dry=0 quiet=0 key name dir sid live="" wid n=0
+  while [[ "${1:-}" == -* ]]; do
+    case "$1" in -n) dry=1 ;; -q) quiet=1 ;; esac; shift
+  done
+  [[ -s "$REG" ]] || { (( quiet )) || echo "nothing to restore"; return 0; }
+  has_session && live="$(tmux list-windows -t "=$SESSION" -F '#{@ccs_key}')"
+  local entries; entries="$(cat "$REG")"   # snapshot before we start changing things
+  while IFS=$'\t' read -r key name dir sid; do
+    [[ -n "$key" ]] || continue
+    grep -qxF "$key" <<<"$live" && continue
+    if [[ ! -d "$dir" ]]; then
+      echo "dropped $name: $dir no longer exists (conversation $sid is still in Claude's history)"
+      (( dry )) || reg_del "$key"
+      continue
+    fi
+    # Claude never saves a conversation with no messages; start fresh in that case.
+    local args="--resume $sid" enc
+    enc="$(printf '%s' "$dir" | sed 's/[^a-zA-Z0-9]/-/g')"
+    [[ -f "$HOME/.claude/projects/$enc/$sid.jsonl" ]] || args=""
+    if (( dry )); then echo "would restore $name  $dir  ${args:-(empty conversation: fresh claude)}"; n=$((n + 1)); continue; fi
+    wid="$(create_window "$dir" 1 "$args" "$name" "$key")"
+    [[ -n "$args" ]] && tmux set-option -w -t "$wid" @ccs_session "$sid"
+    tmux set-option -w -t "$wid" @ccs_state idle
+    reg_put_window "$wid"
+    (( quiet )) || echo "restored $name  $dir"
+    n=$((n + 1))
+  done <<<"$entries"
+  (( quiet || n )) || echo "nothing to restore"
+  return 0
+}
+
+# Focus the terminal window holding the claude session, or launch one.
+cmd_i3() {
+  local class="${CCS_I3_CLASS:-ccs}" term="${CCS_TERMINAL:-kitty}"
+  if i3-msg -q "[class=\"^${class}\$\"] focus" 2>/dev/null &&
+     i3-msg -t get_tree | jq -e --arg c "$class" '.. | objects | select(.window_properties?.class? == $c)' >/dev/null; then
+    return 0
+  fi
+  # No session yet (e.g. after a reboot): bring back what was open.
+  has_session || cmd_restore -q >/dev/null 2>&1 || true
+  local inner="$SELF attach || { $SELF \"$HOME\"; }"
+  case "$term" in
+    kitty) exec kitty --class "$class" -e bash -c "$inner" ;;
+    *)     exec "$term" -e bash -c "$inner" ;;
+  esac
+}
+
+# PIDs of interactive claude processes not running inside tmux.
+orphan_pids() {
+  local pid
+  for pid in $(pgrep -x claude || true); do
+    tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | grep -q '^TMUX=' && continue
+    echo "$pid"
+  done
+}
+
+# True if $1 is an ancestor of this script (i.e. we're running inside it).
+is_ancestor() {
+  local p=$$
+  while [[ "$p" -gt 1 ]]; do
+    [[ "$p" == "$1" ]] && return 0
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')" || return 1
+  done
+  return 1
+}
+
+session_field() { jq -r ".$2 // empty" "$HOME/.claude/sessions/$1.json" 2>/dev/null; }
+
+cmd_orphans() {
+  local pid found=0
+  for pid in $(orphan_pids); do
+    printf '%-8s %-5s %s\n' "$pid" "$(session_field "$pid" status)" "$(readlink "/proc/$pid/cwd" 2>/dev/null)"
+    found=1
+  done
+  (( found )) || echo "no Claude processes outside tmux"
+}
+
+# ccs migrate [-n] [PID...]: quit each idle orphan claude and reopen its exact
+# conversation (--resume <sessionId>) in a window of the claude session.
+cmd_migrate() {
+  local dry=0 pid id cwd status i wid
+  [[ "${1:-}" == -n ]] && { dry=1; shift; }
+  local pids=("$@")
+  (( ${#pids[@]} )) || mapfile -t pids < <(orphan_pids)
+  for pid in "${pids[@]}"; do
+    id="$(session_field "$pid" sessionId)"; cwd="$(session_field "$pid" cwd)"
+    status="$(session_field "$pid" status)"
+    if [[ -z "$id" || -z "$cwd" ]]; then echo "skip $pid: no session metadata"; continue; fi
+    if is_ancestor "$pid";        then echo "skip $pid: that's the session running this command"; continue; fi
+    if [[ "$status" == busy ]];   then echo "skip $pid: busy ($cwd)"; continue; fi
+    if (( dry )); then echo "would move $pid  $cwd  --resume $id"; continue; fi
+    kill -TERM "$pid" 2>/dev/null || { echo "skip $pid: already gone"; continue; }
+    for i in $(seq 1 30); do [[ -d "/proc/$pid" ]] || break; sleep 0.5; done
+    if [[ -d "/proc/$pid" ]]; then echo "skip $pid: did not exit within 15s"; continue; fi
+    wid="$(create_window "$cwd" 1 "--resume $id")"
+    tmux set-option -w -t "$wid" @ccs_state idle
+    tmux set-option -w -t "$wid" @ccs_session "$id"
+    reg_put_window "$wid"
+    echo "moved $pid  $cwd"
+  done
+}
+
+case "${1:-}" in
+  ""|.)        cmd_open 0 "$PWD" ;;
+  new)         shift; cmd_open 1 "${1:-$PWD}" ;;
+  pick|p)      cmd_pick ;;
+  ls|list)     cmd_ls ;;
+  attach|a)    cmd_attach ;;
+  done)        shift; cmd_done "${1:-}" ;;
+  restore)     shift; cmd_restore "$@" ;;
+  save)        cmd_save ;;
+  orphans)     cmd_orphans ;;
+  migrate)     shift; cmd_migrate "$@" ;;
+  i3)          cmd_i3 ;;
+  hook)        shift; cmd_hook "${1:-}" ;;
+  __rows)      list_rows ;;
+  -h|--help|help) sed -n '2,19p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  *)           if [[ -d "$1" ]]; then cmd_open 0 "$1"; else die "unknown command or directory: $1"; fi ;;
+esac
