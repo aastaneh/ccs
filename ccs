@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # ccs- Claude Code Sessions: one tmux session ("claude"), one window per project.
 #
-#   ccs [dir]        open (or jump to) the Claude window for dir (default: $PWD)
-#   ccs new [dir]    open an additional, fresh Claude window for dir
+#   ccs [-d] [dir]   open (or jump to) the Claude window for dir (default: $PWD)
+#                    -d: open it in the background, without attaching
+#   ccs new [-d] [dir]  open an additional, fresh Claude window for dir
 #   ccs pick         fzf picker over all Claude windows (waiting ones first)
 #   ccs ls           list Claude windows
 #   ccs attach       attach to the claude session, restoring it first if needed
@@ -31,6 +32,13 @@ REG="$STATE_DIR/sessions.tsv"   # key <TAB> window name <TAB> dir <TAB> claude s
 die() { echo "ccs: $*" >&2; exit 1; }
 
 has_session() { tmux has-session -t "=$SESSION" 2>/dev/null; }
+
+# tmux (3.5 at least) escapes control characters and tabs in -F output, so
+# multi-field formats are joined with a printable marker and split back into
+# \x1f-separated fields for `read`:  tmux ... -F "$(tfmt a b c)" | tsplit
+TSEP='|~|'
+tfmt()   { local out="$1"; shift; for f in "$@"; do out+="$TSEP$f"; done; printf '%s' "$out"; }
+tsplit() { sed "s/|~|/$(printf '\x1f')/g"; }
 
 new_key() { printf 'k%s%04d' "$(date +%s%N)" "$((RANDOM % 10000))"; }
 
@@ -68,7 +76,7 @@ reg_prune() { with_reg_lock _reg_prune; }
 reg_put_window() {
   local t="$1" key name dir sid
   IFS=$'\x1f' read -r key name dir sid < <(tmux display-message -p -t "$t" \
-    "#{@ccs_key}"$'\x1f'"#{window_name}"$'\x1f'"#{@ccs_path}"$'\x1f'"#{@ccs_session}") || return 0
+    "$(tfmt '#{@ccs_key}' '#{window_name}' '#{@ccs_path}' '#{@ccs_session}')" | tsplit) || return 0
   [[ -n "$key" && -n "$dir" && -n "$sid" ]] || return 0
   reg_put "$key" "$name" "$dir" "$sid"
 }
@@ -84,8 +92,8 @@ has_history() {
 # Print window id of the first window whose @ccs_path equals $1.
 find_window() {
   has_session || return 1
-  tmux list-windows -t "=$SESSION" -F "#{window_id}	#{@ccs_path}" |
-    awk -F'\t' -v p="$1" '$2 == p { print $1; found=1; exit } END { exit !found }'
+  tmux list-windows -t "=$SESSION" -F "$(tfmt '#{window_id}' '#{@ccs_path}')" | tsplit |
+    awk -F'\x1f' -v p="$1" '$2 == p { print $1; found=1; exit } END { exit !found }'
 }
 
 # Unique window name based on $1 (a path or a preferred name).
@@ -160,8 +168,12 @@ create_window() {
 }
 
 # Jump to a window: switch if inside tmux, otherwise attach.
+# With -d (CCS_DETACHED=1), just report the window and stay put.
 goto_window() {
   local wid="$1"
+  if [[ "${CCS_DETACHED:-0}" == 1 ]]; then
+    tmux display-message -p -t "$wid" "opened #{window_name} in session $SESSION"; return 0
+  fi
   tmux select-window -t "$wid"
   if [[ -n "${TMUX:-}" ]]; then
     tmux switch-client -t "$wid"
@@ -186,7 +198,7 @@ list_rows() {
   has_session || return 0
   local now; now="$(date +%s)"
   tmux list-windows -t "=$SESSION" \
-    -F "#{window_id}"$'\x1f'"#{@ccs_state}"$'\x1f'"#{window_name}"$'\x1f'"#{@ccs_path}"$'\x1f'"#{window_activity}" |
+    -F "$(tfmt '#{window_id}' '#{@ccs_state}' '#{window_name}' '#{@ccs_path}' '#{window_activity}')" | tsplit |
   while IFS=$'\x1f' read -r id state name path act; do
     case "$state" in
       waiting) rank=0; mark=$'\e[1;31m● waiting\e[0m' ;;
@@ -214,14 +226,24 @@ cmd_pick() {
   command -v fzf >/dev/null || die "fzf not installed"
   has_session || die "no '$SESSION' session yet- run: ccs [dir]"
   local sel
-  # shellcheck disable=SC2016  # the preview command is expanded by fzf, not bash
-  sel="$(list_rows | fzf --ansi --delimiter=$'\t' --with-nth=4.. --no-sort \
+  # Search only name, branch and path (not the status text). With an empty
+  # query fzf keeps the input order (waiting first); with a query it ranks matches.
+  sel="$(list_rows | fzf --ansi --delimiter=$'\t' --with-nth=4.. --nth=2,3,5 \
+          --layout=reverse --tiebreak=index \
           --header='enter: switch   ctrl-x: done (close window)   ctrl-r: refresh' \
-          --preview='tmux capture-pane -ep -t {1} | tail -n "$FZF_PREVIEW_LINES"' \
+          --preview="$SELF __preview {1} \"\$FZF_PREVIEW_LINES\"" \
           --preview-window='down,60%,border-top' \
           --bind="ctrl-x:execute-silent($SELF done {1})+reload($SELF __rows)" \
           --bind="ctrl-r:reload($SELF __rows)")" || return 0
   goto_window "$(cut -f1 <<<"$sel")"
+}
+
+# Last N lines of a window's content, ignoring the blank space below it.
+cmd_preview() {
+  local n="${2:-20}"
+  tmux capture-pane -ep -t "$1" 2>/dev/null |
+    awk -v n="$n" '{ line[NR] = $0; if ($0 ~ /[^[:space:]]/ && $0 !~ /^(\033\[[0-9;]*m)+$/) last = NR }
+                   END { s = last - n + 1; if (s < 1) s = 1; for (i = s; i <= last; i++) print line[i] }'
 }
 
 cmd_attach() {
@@ -240,7 +262,7 @@ cmd_done() {
   elif [[ "$target" != @* && "$target" != %* ]]; then
     target="=$SESSION:=$target"
   fi
-  IFS=$'\x1f' read -r wid key < <(tmux display-message -p -t "$target" "#{window_id}"$'\x1f'"#{@ccs_key}" 2>/dev/null) ||
+  IFS=$'\x1f' read -r wid key < <(tmux display-message -p -t "$target" "$(tfmt '#{window_id}' '#{@ccs_key}')" 2>/dev/null | tsplit) ||
     die "no such window: ${1:-}"
   [[ -n "$key" ]] && reg_del "$key"
   tmux kill-window -t "$wid"
@@ -256,7 +278,7 @@ cmd_hook() {
   [[ -n "${CCS_DEBUG_LOG:-}" ]] && printf '%s %s %s\n' "$(date +%T)" "$state" "$input" >>"$CCS_DEBUG_LOG"
   [[ -n "${TMUX_PANE:-}" ]] || exit 0
   IFS=$'\x1f' read -r path key cur < <(tmux display-message -p -t "$TMUX_PANE" \
-    "#{@ccs_path}"$'\x1f'"#{@ccs_key}"$'\x1f'"#{@ccs_session}" 2>/dev/null) || exit 0
+    "$(tfmt '#{@ccs_path}' '#{@ccs_key}' '#{@ccs_session}')" 2>/dev/null | tsplit) || exit 0
   [[ -n "$path" ]] || exit 0    # not a ccs window
   if [[ -z "$key" ]]; then key="$(new_key)"; tmux set-option -w -t "$TMUX_PANE" @ccs_key "$key" 2>/dev/null || true; fi
 
@@ -300,7 +322,7 @@ cmd_save() {
     sid="$([[ -n "$pid" ]] && session_field "$pid" sessionId || true)"
     [[ -n "$sid" ]] && tmux set-option -w -t "$wid" @ccs_session "$sid"
     reg_put_window "$wid"; n=$((n + 1))
-  done < <(tmux list-windows -t "=$SESSION" -F "#{window_id}"$'\x1f'"#{@ccs_key}"$'\x1f'"#{@ccs_path}")
+  done < <(tmux list-windows -t "=$SESSION" -F "$(tfmt '#{window_id}' '#{@ccs_key}' '#{@ccs_path}')" | tsplit)
   reg_prune
   echo "saved $(wc -l <"$REG") of $n windows to $REG"
 }
@@ -519,9 +541,10 @@ cmd_uninstall() {
   (( dry )) || echo "done. Your tmux session and Claude conversations are untouched."
 }
 
+if [[ "${1:-}" == -d ]]; then CCS_DETACHED=1; shift; fi
 case "${1:-}" in
   ""|.)        cmd_open 0 "$PWD" ;;
-  new)         shift; cmd_open 1 "${1:-$PWD}" ;;
+  new)         shift; [[ "${1:-}" == -d ]] && { CCS_DETACHED=1; shift; }; cmd_open 1 "${1:-$PWD}" ;;
   pick|p)      cmd_pick ;;
   ls|list)     cmd_ls ;;
   attach|a)    cmd_attach ;;
@@ -534,6 +557,7 @@ case "${1:-}" in
   uninstall)   shift; cmd_uninstall "$@" ;;
   hook)        shift; cmd_hook "${1:-}" ;;
   __rows)      list_rows ;;
-  -h|--help|help) sed -n '2,21p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  __preview)   shift; cmd_preview "$@" ;;
+  -h|--help|help) sed -n '2,22p' "$SELF" | sed 's/^# \{0,1\}//' ;;
   *)           if [[ -d "$1" ]]; then cmd_open 0 "$1"; else die "unknown command or directory: $1"; fi ;;
 esac

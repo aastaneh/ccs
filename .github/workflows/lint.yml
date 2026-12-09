@@ -14,7 +14,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: bash syntax
-        run: bash -n ccs
+        run: bash -n ccs tests/smoke.sh
       - name: shellcheck
         # Same pinned version as `make lint`, so local and CI results match.
-        run: docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.12.0 ccs
+        run: docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.12.0 ccs tests/smoke.sh
+
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install tmux and jq
+        run: sudo apt-get update && sudo apt-get install -y tmux jq
+      - name: smoke test
+        run: tests/smoke.sh ./ccs

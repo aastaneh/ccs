@@ -2,9 +2,7 @@
 
 Keep all your [Claude Code](https://claude.com/claude-code) sessions in one tmux session, one window per project, and see at a glance which ones are waiting for you.
 
-```
-[claude] 0:webapp ✓  1:infra …  2:api ●  3:docs ✓  4:cli ✓
-```
+![ccs demo: opening a project, then switching between sessions with the picker](demo/ccs.gif)
 
 If you run Claude Code in a lot of projects at once, you end up with a dozen terminal windows scattered across your desktop, and you have to check each one to find out whether it's working, finished or stuck on a permission prompt. `ccs` replaces those windows with:
 
@@ -74,9 +72,9 @@ This removes the `ccs` hooks (keeping all your other settings and hooks, and sav
 
 | Command | What it does |
 |---|---|
-| `ccs [dir]` | Open the Claude window for `dir` (default: the current directory), or jump to it if it's open. A new window resumes the directory's most recent conversation (`claude --continue`) |
-| `ccs new [dir]` | Open an extra window for `dir` with a fresh conversation |
-| `ccs pick` | Picker over all windows. Enter switches, `Ctrl-x` closes a window for good, `Ctrl-r` refreshes |
+| `ccs [-d] [dir]` | Open the Claude window for `dir` (default: the current directory), or jump to it if it's open. A new window resumes the directory's most recent conversation (`claude --continue`). With `-d`, open it in the background without attaching, for example to open several projects from a script |
+| `ccs new [-d] [dir]` | Open an extra window for `dir` with a fresh conversation |
+| `ccs pick` | Picker over all windows, waiting ones first, with a preview of each. Type to search by name, branch or path. Enter switches, `Ctrl-x` closes a window for good, `Ctrl-r` refreshes |
 | `ccs ls` | List windows with their status, branch and age |
 | `ccs attach` | Attach to the `claude` session, first restoring it if it doesn't exist (for example after a reboot). Opens the picker if you're already inside tmux |
 | `ccs done [window]` | Close a window for good (default: the current window) |
@@ -178,9 +176,12 @@ To see exactly what's applied, look at `tmux_conf()` in the script. To use your 
 
 ```sh
 make lint    # bash -n plus shellcheck
+make test    # smoke test against your installed tmux
 ```
 
 `make lint` runs the same pinned shellcheck version (in Docker) as the GitHub Actions check that runs on every pull request. Without Docker, it falls back to your local `shellcheck`.
+
+`make test` runs `tests/smoke.sh`, which exercises opening windows, the hooks, the picker's list, `done`, `save` and `restore`. It runs on its own private tmux server, so it's safe to run while you're using `ccs`. GitHub Actions runs it on every pull request too, with Ubuntu's tmux. Different tmux versions format their output differently, and that has broken `ccs` before, so run it against any tmux version you want to support.
 
 ## License
 
