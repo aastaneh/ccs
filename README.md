@@ -14,51 +14,61 @@ If you run Claude Code in a lot of projects at once, you end up with a dozen ter
 - **Restore after a reboot.** Any window you didn't close on purpose comes back with `ccs restore`, resumed on the same conversation.
 - **Migration.** `ccs migrate` moves Claude sessions already running in other terminals into tmux without losing their conversations.
 
-It's a single bash script of about 400 lines on top of tmux, fzf and jq. It doesn't replace your terminal or your multiplexer.
+It's a single bash script of about 500 lines on top of tmux, fzf and jq. It doesn't replace your terminal or your multiplexer.
 
 ## Requirements
 
 - tmux 3.2 or later
 - bash 4 or later, `flock` (from util-linux), [fzf](https://github.com/junegunn/fzf) and [jq](https://jqlang.github.io/jq/)
 - Claude Code
-- Optional: git (for showing branches in the picker), and i3 plus kitty for the window-manager shortcut
+- Optional: git, for showing branches in the picker
 
-It's developed on Linux. Apart from the optional i3 shortcut, nothing in it is Linux-specific.
+It's developed on Linux, but nothing in it is Linux-specific.
 
 ## Install
 
-1. Put `ccs` on your PATH. Keep `tmux.conf` next to the real script, because `ccs` reads it from the same directory:
+```sh
+git clone https://github.com/<you>/ccs ~/src/ccs
+~/src/ccs/ccs install          # -n for a dry run
+```
 
-   ```sh
-   git clone https://github.com/<you>/ccs ~/src/ccs
-   ln -s ~/src/ccs/ccs ~/.local/bin/ccs
-   ```
+`ccs install` does the following, and is safe to run again:
 
-2. Add the status hooks to `~/.claude/settings.json`. Merge them into any `hooks` you already have:
+1. **Links `ccs` onto your PATH**, as `~/.local/bin/ccs` (change the directory with `--bin-dir DIR`). Keep the clone where it is, because the link points into it; `git pull` then updates `ccs`. `ccs` is a single self-contained file, so if you'd rather not keep a clone, copy the script anywhere on your PATH and run `ccs install` from there.
+2. **Adds the status hooks** to `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`). It saves a backup of the file first, replaces any earlier `ccs` hooks, and leaves every other setting and hook alone. The hooks do nothing in Claude sessions that `ccs` didn't start, and exit in a few milliseconds.
 
-   ```json
-   {
-     "hooks": {
-       "SessionStart":     [{ "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook -",       "timeout": 5 }] }],
-       "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook running", "timeout": 5 }] }],
-       "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook running", "timeout": 5 }] }],
-       "PreToolUse":       [{ "matcher": "AskUserQuestion",
-                              "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook waiting", "timeout": 5 }] }],
-       "Notification":     [{ "matcher": "permission_prompt|elicitation_dialog",
-                              "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook waiting", "timeout": 5 }] }],
-       "Stop":             [{ "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook idle",    "timeout": 5 }] }],
-       "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook clear",   "timeout": 5 }] }]
-     }
-   }
-   ```
+Claude sessions that are already running pick up the hooks once they're restarted.
 
-   The hooks do nothing in Claude sessions that `ccs` didn't start, and exit in a few milliseconds.
+<details>
+<summary>The hooks it adds</summary>
 
-3. Optional, for i3: add a keybinding that focuses the Claude terminal, or opens one (restoring your windows first if there's no `claude` session yet):
+```json
+{
+  "hooks": {
+    "SessionStart":     [{ "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook -",       "timeout": 5 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook running", "timeout": 5 }] }],
+    "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook running", "timeout": 5 }] }],
+    "PreToolUse":       [{ "matcher": "AskUserQuestion",
+                           "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook waiting", "timeout": 5 }] }],
+    "Notification":     [{ "matcher": "permission_prompt|elicitation_dialog",
+                           "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook waiting", "timeout": 5 }] }],
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook idle",    "timeout": 5 }] }],
+    "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "~/.local/bin/ccs hook clear",   "timeout": 5 }] }]
+  }
+}
+```
 
-   ```
-   bindsym $mod+grave exec --no-startup-id ~/.local/bin/ccs i3
-   ```
+`ccs install` writes the full path of the link instead of `~`.
+
+</details>
+
+### Uninstall
+
+```sh
+ccs uninstall           # -n for a dry run; --purge also deletes the restore list
+```
+
+This removes the `ccs` hooks (keeping all your other settings and hooks, and saving a backup first), and the link on your PATH. Your tmux session and Claude conversations are left alone. The restore list in `~/.local/state/ccs` is kept unless you pass `--purge`.
 
 ## Usage
 
@@ -68,13 +78,14 @@ It's developed on Linux. Apart from the optional i3 shortcut, nothing in it is L
 | `ccs new [dir]` | Open an extra window for `dir` with a fresh conversation |
 | `ccs pick` | Picker over all windows. Enter switches, `Ctrl-x` closes a window for good, `Ctrl-r` refreshes |
 | `ccs ls` | List windows with their status, branch and age |
-| `ccs attach` | Attach to the `claude` session (opens the picker if you're already inside tmux) |
+| `ccs attach` | Attach to the `claude` session, first restoring it if it doesn't exist (for example after a reboot). Opens the picker if you're already inside tmux |
 | `ccs done [window]` | Close a window for good (default: the current window) |
 | `ccs restore [-n]` | Reopen windows that were open before a reboot or crash (`-n` shows what it would do) |
 | `ccs save` | Record every open window's conversation for restore |
 | `ccs orphans` | List Claude sessions running outside tmux |
 | `ccs migrate [-n] [PID...]` | Move those sessions into tmux, resuming each one's exact conversation |
-| `ccs i3` | Focus the Claude terminal in i3, or open one |
+| `ccs install [-n] [--bin-dir DIR]` | Link `ccs` onto your PATH and add the hooks (see [Install](#install)) |
+| `ccs uninstall [-n] [--purge]` | Remove the link and hooks |
 
 Inside tmux, `prefix + g` opens the picker in a popup.
 
@@ -118,9 +129,23 @@ ccs migrate        # move every idle one
 
 The old terminal windows stay open at a shell prompt afterwards, and you can close them.
 
+## A desktop shortcut
+
+`ccs attach` is all a keyboard shortcut needs: it attaches to the `claude` session, restoring your windows first if there's no session yet, such as after a reboot. Point your window manager or desktop at a terminal running it, for example `kitty -e ccs attach` or `gnome-terminal -- ccs attach`.
+
+With a tiling window manager, you'll usually want the shortcut to jump to the Claude terminal if it's already open, and only start one otherwise. In i3 or Sway, give the terminal its own window class and focus by that class:
+
+```
+# ~/.config/i3/config
+bindsym $mod+grave exec --no-startup-id \
+    i3-msg -q '[class="^ccs$"] focus' || kitty --class ccs -e sh -c 'ccs attach || ccs ~'
+```
+
+`i3-msg` fails when no window matches, so a new terminal starts only when there isn't one already. The `|| ccs ~` fallback opens a first window in your home directory when there's nothing to restore. For Sway, use `swaymsg` and `app_id` instead of `i3-msg` and `class`. Other terminals have their own options for setting the class, for example `alacritty --class ccs` or `wezterm start --class ccs`.
+
 ## tmux settings
 
-When `ccs` creates the `claude` session, it loads `tmux.conf` from its own directory. That file:
+When `ccs` creates the `claude` session, it applies a few tmux settings that are built into the script. They:
 
 - sets a short `escape-time`, so pressing Esc to interrupt Claude feels immediate
 - turns on `extended-keys`, so `Shift+Enter` works
@@ -130,6 +155,8 @@ When `ccs` creates the `claude` session, it loads `tmux.conf` from its own direc
 
 These are global tmux options, so they also apply to your other tmux sessions on the same server. The markers only appear on windows `ccs` created.
 
+To see exactly what's applied, look at `tmux_conf()` in the script. To use your own settings instead, set `CCS_TMUX_CONF=/path/to/file`. Set `CCS_TMUX_CONF=none` to apply nothing, for example if your `~/.tmux.conf` already covers it. Without the built-in settings you lose the status markers in the tab bar and the `prefix + g` binding, unless your own file sets them.
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -137,8 +164,7 @@ These are global tmux options, so they also apply to your other tmux sessions on
 | `CCS_SESSION` | `claude` | Name of the tmux session |
 | `CCS_CLAUDE` | `claude` | Command used to start Claude Code |
 | `CCS_STATE_DIR` | `~/.local/state/ccs` | Where the restore list is kept |
-| `CCS_TERMINAL` | `kitty` | Terminal that `ccs i3` opens |
-| `CCS_I3_CLASS` | `ccs` | Window class that `ccs i3` uses to find its terminal |
+| `CCS_TMUX_CONF` | (built in) | tmux settings to load when creating the session: a file path, or `none` |
 | `CCS_DEBUG_LOG` | (unset) | If set to a file, the hooks log every payload Claude Code sends them |
 
 ## Limitations
@@ -147,6 +173,14 @@ These are global tmux options, so they also apply to your other tmux sessions on
 - **No pane support yet.** `ccs` keeps each project's directory, status and conversation per *window*, so a project has to stay in its own window. If you move one into another window with `join-pane`, the two projects' status markers will overwrite each other, and the moved project will drop off the restore list.
 - **Running programs don't survive a reboot.** Only the Claude conversations come back.
 - **Closing from tmux directly.** A window closed with tmux's own commands (rather than `/exit`, `Ctrl-x` or `ccs done`) drops off the restore list the next time any session finishes a turn.
+
+## Development
+
+```sh
+make lint    # bash -n plus shellcheck
+```
+
+`make lint` runs the same pinned shellcheck version (in Docker) as the GitHub Actions check that runs on every pull request. Without Docker, it falls back to your local `shellcheck`.
 
 ## License
 

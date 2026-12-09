@@ -5,13 +5,15 @@
 #   ccs new [dir]    open an additional, fresh Claude window for dir
 #   ccs pick         fzf picker over all Claude windows (waiting ones first)
 #   ccs ls           list Claude windows
-#   ccs attach       attach to the claude session (picker if already inside tmux)
+#   ccs attach       attach to the claude session, restoring it first if needed
+#                    (opens the picker if you're already inside tmux)
 #   ccs done [WIN]   close a window and drop it from restore (default: current window)
 #   ccs restore [-n] reopen windows that were open before a reboot/crash (-n: dry run)
 #   ccs save         record every open window's conversation for restore
 #   ccs orphans      list Claude processes running outside tmux
 #   ccs migrate [-n] [PID...]  move orphans into tmux, resuming their exact conversation (-n: dry run)
-#   ccs i3           focus the ccs terminal window in i3, or launch one (restoring if needed)
+#   ccs install [-n] [--bin-dir DIR]   link ccs onto PATH and add Claude Code hooks
+#   ccs uninstall [-n] [--purge]       remove the link and hooks
 #   ccs hook STATE   internal: called by Claude Code hooks to set window status
 #
 # "Done" = the window is gone on purpose: you quit Claude (/exit, Ctrl-D), pressed
@@ -22,7 +24,6 @@ set -euo pipefail
 
 SESSION="${CCS_SESSION:-claude}"
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
-CCS_DIR="$(dirname "$SELF")"
 CLAUDE_BIN="${CCS_CLAUDE:-claude}"
 STATE_DIR="${CCS_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ccs}"
 REG="$STATE_DIR/sessions.tsv"   # key <TAB> window name <TAB> dir <TAB> claude session id
@@ -92,15 +93,47 @@ window_name() {
   local base n=2 name
   base="$(basename "$1" | tr ".:" "--")"; name="$base"
   if has_session; then
-    while tmux list-windows -t "=$SESSION" -F '#{window_name}' | grep -qxF "$name"; do
+    while grep -qxF "$name" < <(tmux list-windows -t "=$SESSION" -F '#{window_name}'); do
       name="$base-$n"; n=$((n + 1))
     done
   fi
   printf '%s' "$name"
 }
 
+# tmux settings applied when ccs creates the session. They are global to the tmux
+# server, but the status markers only appear on windows ccs created.
+# Set CCS_TMUX_CONF=/path/to/file to load your own file instead, or =none to skip.
+tmux_conf() {
+  cat <<EOF
+
+# Claude Code friendliness
+set -sg escape-time 10                 # snappy Esc (interrupt in Claude)
+set -g  extended-keys on               # shift+enter etc.
+set -as terminal-features 'xterm*:extkeys:RGB'
+set -g  default-terminal "tmux-256color"
+set -g  history-limit 50000
+set -g  focus-events on
+
+# Window list: marker per Claude state, set by \`ccs hook\` from Claude Code hooks
+#   ● red    = waiting for you (permission prompt / question)
+#   ✓ green  = finished its turn
+#   … yellow = working
+set -g window-status-format         ' #I:#W#{?#{==:#{@ccs_state},waiting},#[fg=red bold] ●#[default],#{?#{==:#{@ccs_state},idle},#[fg=green] ✓#[default],#{?#{==:#{@ccs_state},running},#[fg=yellow] …#[default],}}} '
+set -g window-status-current-format '#[reverse] #I:#W#{?#{==:#{@ccs_state},waiting}, ●,#{?#{==:#{@ccs_state},idle}, ✓,#{?#{==:#{@ccs_state},running}, …,}}} #[default]'
+set -g status-left-length 20
+set -g status-right '#[dim]prefix+g: pick  '
+
+# prefix + g  → fzf picker in a popup
+bind g display-popup -E -w 90% -h 80% "$SELF pick"
+EOF
+}
+
 ensure_server_config() {
-  tmux source-file "$CCS_DIR/tmux.conf" 2>/dev/null || true
+  case "${CCS_TMUX_CONF:-}" in
+    none) ;;
+    "")   tmux_conf | tmux source-file - 2>/dev/null || true ;;
+    *)    tmux source-file "$CCS_TMUX_CONF" 2>/dev/null || echo "ccs: could not load $CCS_TMUX_CONF" >&2 ;;
+  esac
 }
 
 # create_window DIR FRESH(0|1) [CLAUDE_ARGS] [NAME] [KEY] -> prints window id
@@ -181,6 +214,7 @@ cmd_pick() {
   command -v fzf >/dev/null || die "fzf not installed"
   has_session || die "no '$SESSION' session yet — run: ccs [dir]"
   local sel
+  # shellcheck disable=SC2016  # the preview command is expanded by fzf, not bash
   sel="$(list_rows | fzf --ansi --delimiter=$'\t' --with-nth=4.. --no-sort \
           --header='enter: switch   ctrl-x: done (close window)   ctrl-r: refresh' \
           --preview='tmux capture-pane -ep -t {1} | tail -n "$FZF_PREVIEW_LINES"' \
@@ -192,7 +226,8 @@ cmd_pick() {
 
 cmd_attach() {
   if [[ -n "${TMUX:-}" ]]; then cmd_pick; return; fi
-  has_session || die "no '$SESSION' session yet — run: ccs [dir]"
+  has_session || cmd_restore -q
+  has_session || die "no '$SESSION' session and nothing to restore — run: ccs [dir]"
   exec tmux attach-session -t "=$SESSION"
 }
 
@@ -303,27 +338,11 @@ cmd_restore() {
   return 0
 }
 
-# Focus the terminal window holding the claude session, or launch one.
-cmd_i3() {
-  local class="${CCS_I3_CLASS:-ccs}" term="${CCS_TERMINAL:-kitty}"
-  if i3-msg -q "[class=\"^${class}\$\"] focus" 2>/dev/null &&
-     i3-msg -t get_tree | jq -e --arg c "$class" '.. | objects | select(.window_properties?.class? == $c)' >/dev/null; then
-    return 0
-  fi
-  # No session yet (e.g. after a reboot): bring back what was open.
-  has_session || cmd_restore -q >/dev/null 2>&1 || true
-  local inner="$SELF attach || { $SELF \"$HOME\"; }"
-  case "$term" in
-    kitty) exec kitty --class "$class" -e bash -c "$inner" ;;
-    *)     exec "$term" -e bash -c "$inner" ;;
-  esac
-}
-
 # PIDs of interactive claude processes not running inside tmux.
 orphan_pids() {
   local pid
   for pid in $(pgrep -x claude || true); do
-    tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | grep -q '^TMUX=' && continue
+    grep -qz '^TMUX=' "/proc/$pid/environ" 2>/dev/null && continue
     echo "$pid"
   done
 }
@@ -352,7 +371,7 @@ cmd_orphans() {
 # ccs migrate [-n] [PID...]: quit each idle orphan claude and reopen its exact
 # conversation (--resume <sessionId>) in a window of the claude session.
 cmd_migrate() {
-  local dry=0 pid id cwd status i wid
+  local dry=0 pid id cwd status wid
   [[ "${1:-}" == -n ]] && { dry=1; shift; }
   local pids=("$@")
   (( ${#pids[@]} )) || mapfile -t pids < <(orphan_pids)
@@ -364,7 +383,7 @@ cmd_migrate() {
     if [[ "$status" == busy ]];   then echo "skip $pid: busy ($cwd)"; continue; fi
     if (( dry )); then echo "would move $pid  $cwd  --resume $id"; continue; fi
     kill -TERM "$pid" 2>/dev/null || { echo "skip $pid: already gone"; continue; }
-    for i in $(seq 1 30); do [[ -d "/proc/$pid" ]] || break; sleep 0.5; done
+    for _ in $(seq 1 30); do [[ -d "/proc/$pid" ]] || break; sleep 0.5; done
     if [[ -d "/proc/$pid" ]]; then echo "skip $pid: did not exit within 15s"; continue; fi
     wid="$(create_window "$cwd" 1 "--resume $id")"
     tmux set-option -w -t "$wid" @ccs_state idle
@@ -372,6 +391,132 @@ cmd_migrate() {
     reg_put_window "$wid"
     echo "moved $pid  $cwd"
   done
+}
+
+# ----------------------------------------------------------- install --------
+
+CLAUDE_SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+# shellcheck disable=SC2016  # $b and friends are jq variables, not bash ones
+# jq program: remove every hook whose command is "…ccs hook …", then tidy up.
+JQ_STRIP='
+  def is_ccs: (.command // "") | test("(^|/)ccs hook( |$)");
+  if .hooks then
+    .hooks |= (with_entries(
+                 .value |= (map(.hooks |= map(select(is_ccs | not)))
+                            | map(select((.hooks | length) > 0))))
+               | with_entries(select((.value | length) > 0)))
+    | if (.hooks | length) == 0 then del(.hooks) else . end
+  else . end'
+
+# jq program: add ccs hooks for binary $b (applied after JQ_STRIP).
+# shellcheck disable=SC2016  # jq variables, not bash ones
+JQ_ADD='
+  def h(s): {type: "command", command: ($b + " hook " + s), timeout: 5};
+  def add(ev; group): .hooks[ev] = ((.hooks[ev] // []) + [group]);
+  add("SessionStart";     {hooks: [h("-")]})
+  | add("UserPromptSubmit"; {hooks: [h("running")]})
+  | add("PostToolUse";      {hooks: [h("running")]})
+  | add("PreToolUse";       {matcher: "AskUserQuestion", hooks: [h("waiting")]})
+  | add("Notification";     {matcher: "permission_prompt|elicitation_dialog", hooks: [h("waiting")]})
+  | add("Stop";             {hooks: [h("idle")]})
+  | add("SessionEnd";       {hooks: [h("clear")]})'
+
+# Rewrite the Claude settings file through jq program $1 (extra args passed to jq).
+# Returns 1 if nothing would change. With CHECK_ONLY=1, only reports that.
+edit_settings() {
+  local prog="$1"; shift
+  if [[ "${CHECK_ONLY:-0}" == 1 ]]; then
+    [[ -s "$CLAUDE_SETTINGS" ]] || return 0
+    if cmp -s <(jq -S "$@" "$prog" "$CLAUDE_SETTINGS" 2>/dev/null) <(jq -S . "$CLAUDE_SETTINGS"); then return 1; fi
+    return 0
+  fi
+  local f="$CLAUDE_SETTINGS" tmp
+  mkdir -p "$(dirname "$f")"
+  [[ -s "$f" ]] || echo '{}' >"$f"
+  jq -e . "$f" >/dev/null 2>&1 || die "$f is not valid JSON; fix it first"
+  tmp="$(mktemp "$f.ccs.XXXXXX")"
+  jq "$@" "$prog" "$f" >"$tmp" || { rm -f "$tmp"; die "failed to update $f"; }
+  if cmp -s <(jq -S . "$tmp") <(jq -S . "$f"); then rm -f "$tmp"; return 1; fi
+  cp -p "$f" "$f.bak-ccs-$(date +%Y%m%d%H%M%S)"
+  mv -f "$tmp" "$f"
+}
+
+cmd_install() {
+  local dry=0 bin="$HOME/.local/bin"
+  while (( $# )); do
+    case "$1" in
+      -n|--dry-run) dry=1 ;;
+      --bin-dir)    bin="${2:?--bin-dir needs a directory}"; shift ;;
+      *)            die "install: unknown option $1" ;;
+    esac; shift
+  done
+  local link="$bin/ccs" missing=()
+  for dep in tmux jq fzf flock; do command -v "$dep" >/dev/null || missing+=("$dep"); done
+  (( ${#missing[@]} == 0 )) || echo "warning: missing dependencies: ${missing[*]}"
+
+  # 1. link onto PATH
+  if [[ "$(readlink -f "$link" 2>/dev/null)" == "$SELF" ]]; then
+    echo "ok      $link -> $SELF"
+  elif [[ -e "$link" && ! -L "$link" ]]; then
+    die "$link exists and is not a symlink; move it away or use --bin-dir"
+  elif (( dry )); then
+    echo "would   link $link -> $SELF"
+  else
+    mkdir -p "$bin"; ln -sfn "$SELF" "$link"; echo "linked  $link -> $SELF"
+  fi
+  case ":$PATH:" in *":$bin:"*) ;; *) echo "note    $bin is not on your PATH" ;; esac
+
+  # 2. Claude Code hooks (replace any previous ccs hooks, keep everything else)
+  if (( dry )); then
+    if CHECK_ONLY=1 edit_settings "$JQ_STRIP | $JQ_ADD" --arg b "$link"; then
+      echo "would   add ccs hooks to $CLAUDE_SETTINGS"
+    else
+      echo "ok      hooks already in $CLAUDE_SETTINGS"
+    fi
+  elif edit_settings "$JQ_STRIP | $JQ_ADD" --arg b "$link"; then
+    echo "hooks   added to $CLAUDE_SETTINGS (backup saved next to it)"
+  else
+    echo "ok      hooks already in $CLAUDE_SETTINGS"
+  fi
+
+  (( dry )) || echo "done. Running Claude sessions pick up the hooks after a restart; then run: ccs"
+}
+
+cmd_uninstall() {
+  local dry=0 purge=0
+  while (( $# )); do
+    case "$1" in
+      -n|--dry-run) dry=1 ;;
+      --purge)      purge=1 ;;
+      *)            die "uninstall: unknown option $1" ;;
+    esac; shift
+  done
+
+  # 1. hooks
+  if [[ -f "$CLAUDE_SETTINGS" ]] && jq -e '[.. | objects | .command? // empty | select(test("(^|/)ccs hook( |$)"))] | length > 0' \
+       "$CLAUDE_SETTINGS" >/dev/null 2>&1; then
+    if (( dry )); then echo "would   remove ccs hooks from $CLAUDE_SETTINGS"
+    else edit_settings "$JQ_STRIP" && echo "hooks   removed from $CLAUDE_SETTINGS (backup saved next to it)"; fi
+  else
+    echo "ok      no ccs hooks in $CLAUDE_SETTINGS"
+  fi
+
+  # 2. symlinks on PATH that point at this script
+  local d l
+  IFS=: read -ra dirs <<<"$PATH"
+  for d in "${dirs[@]}" "$HOME/.local/bin"; do
+    l="$d/ccs"
+    [[ -L "$l" && "$(readlink -f "$l")" == "$SELF" ]] || continue
+    if (( dry )); then echo "would   remove $l"; else rm -f "$l" && echo "removed $l"; fi
+  done
+
+  # 3. state
+  if (( purge )); then
+    if (( dry )); then echo "would   delete $STATE_DIR"; else rm -rf "$STATE_DIR" && echo "deleted $STATE_DIR"; fi
+  elif [[ -d "$STATE_DIR" ]]; then
+    echo "kept    $STATE_DIR (restore list; use --purge to delete)"
+  fi
+  (( dry )) || echo "done. Your tmux session and Claude conversations are untouched."
 }
 
 case "${1:-}" in
@@ -385,9 +530,10 @@ case "${1:-}" in
   save)        cmd_save ;;
   orphans)     cmd_orphans ;;
   migrate)     shift; cmd_migrate "$@" ;;
-  i3)          cmd_i3 ;;
+  install)     shift; cmd_install "$@" ;;
+  uninstall)   shift; cmd_uninstall "$@" ;;
   hook)        shift; cmd_hook "${1:-}" ;;
   __rows)      list_rows ;;
-  -h|--help|help) sed -n '2,19p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help) sed -n '2,21p' "$SELF" | sed 's/^# \{0,1\}//' ;;
   *)           if [[ -d "$1" ]]; then cmd_open 0 "$1"; else die "unknown command or directory: $1"; fi ;;
 esac
