@@ -28,7 +28,7 @@ It's developed on Linux, but nothing in it is Linux-specific.
 ## Install
 
 ```sh
-git clone https://github.com/<you>/ccs ~/src/ccs
+git clone https://github.com/aastaneh/ccs ~/src/ccs
 ~/src/ccs/ccs install          # -n for a dry run
 ```
 
