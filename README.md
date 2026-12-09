@@ -1,4 +1,4 @@
-# ccs — Claude Code Sessions
+# ccs- Claude Code Sessions
 
 Keep all your [Claude Code](https://claude.com/claude-code) sessions in one tmux session, one window per project, and see at a glance which ones are waiting for you.
 

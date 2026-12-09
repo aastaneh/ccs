@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ccs — Claude Code Sessions: one tmux session ("claude"), one window per project.
+# ccs- Claude Code Sessions: one tmux session ("claude"), one window per project.
 #
 #   ccs [dir]        open (or jump to) the Claude window for dir (default: $PWD)
 #   ccs new [dir]    open an additional, fresh Claude window for dir
@@ -145,7 +145,7 @@ create_window() {
   if [[ -n "$args" ]]; then cmd="$CLAUDE_BIN $args"
   elif [[ "$fresh" == 0 ]] && has_history "$dir"; then cmd="$CLAUDE_BIN --continue"; fi
   # Clean quit closes the window; a crash leaves a shell so you can read the error.
-  local run="$cmd || { echo; echo '[claude exited with an error — run: $cmd]'; exec \"\${SHELL:-bash}\"; }"
+  local run="$cmd || { echo; echo '[claude exited with an error- run: $cmd]'; exec \"\${SHELL:-bash}\"; }"
   if has_session; then
     wid="$(tmux new-window -d -P -F '#{window_id}' -t "=$SESSION:" -n "$name" -c "$dir" "$run")"
   else
@@ -212,7 +212,7 @@ cmd_ls() {
 
 cmd_pick() {
   command -v fzf >/dev/null || die "fzf not installed"
-  has_session || die "no '$SESSION' session yet — run: ccs [dir]"
+  has_session || die "no '$SESSION' session yet- run: ccs [dir]"
   local sel
   # shellcheck disable=SC2016  # the preview command is expanded by fzf, not bash
   sel="$(list_rows | fzf --ansi --delimiter=$'\t' --with-nth=4.. --no-sort \
@@ -227,7 +227,7 @@ cmd_pick() {
 cmd_attach() {
   if [[ -n "${TMUX:-}" ]]; then cmd_pick; return; fi
   has_session || cmd_restore -q
-  has_session || die "no '$SESSION' session and nothing to restore — run: ccs [dir]"
+  has_session || die "no '$SESSION' session and nothing to restore- run: ccs [dir]"
   exec tmux attach-session -t "=$SESSION"
 }
 
@@ -235,7 +235,7 @@ cmd_attach() {
 cmd_done() {
   local target="${1:-}" key wid
   if [[ -z "$target" ]]; then
-    [[ -n "${TMUX_PANE:-}" ]] || die "not inside tmux — give a window name, e.g. ccs done webapp"
+    [[ -n "${TMUX_PANE:-}" ]] || die "not inside tmux- give a window name, e.g. ccs done webapp"
     target="$TMUX_PANE"
   elif [[ "$target" != @* && "$target" != %* ]]; then
     target="=$SESSION:=$target"
