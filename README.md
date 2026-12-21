@@ -84,6 +84,7 @@ This removes the `ccs` hooks (keeping all your other settings and hooks, and sav
 | `ccs save` | Record every open window's conversation for restore |
 | `ccs orphans` | List Claude sessions running outside tmux |
 | `ccs migrate [-n] [PID...]` | Move those sessions into tmux, resuming each one's exact conversation |
+| `ccs restart [-n] [-a] [PID...]` | Restart idle sessions that aren't on the installed Claude Code version, in place (see [Updating Claude Code](#updating-claude-code)) |
 | `ccs install [-n] [--bin-dir DIR]` | Link `ccs` onto your PATH and add the hooks (see [Install](#install)) |
 | `ccs uninstall [-n] [--purge]` | Remove the link and hooks |
 | `ccs doctor` | Check dependencies and their versions, the hooks, and the session and restore list (see [Troubleshooting](#troubleshooting)) |
@@ -129,6 +130,20 @@ ccs migrate        # move every idle one
 `migrate` reads which conversation each process is on from `~/.claude/sessions/<pid>.json`, so even several sessions in the same directory each come back on the right conversation. For each one, it stops the old process cleanly, waits for it to exit, and reopens the conversation in a new window. It skips sessions that are busy and the session you run it from. Text typed into a prompt but not yet sent is lost; everything that was sent is kept.
 
 The old terminal windows stay open at a shell prompt afterwards, and you can close them.
+
+## Updating Claude Code
+
+A running session stays on the version it started with. After an update, restart them all:
+
+```sh
+ccs restart -n     # dry run
+ccs restart        # restart every idle session that's on another version
+ccs restart -a     # also restart those already on the installed version
+```
+
+Each session is stopped cleanly, then resumed on the same conversation in the same window. As well as sessions already on the installed version, `restart` skips any that are busy or waiting for you, and the one you run it from. Give it PIDs to restart only those sessions, whatever version they're on. It only covers the `claude` tmux session; `ccs migrate` restarts the ones outside tmux as it moves them.
+
+Text typed into a prompt but not yet sent is lost, and so are command-line options you started a session with, such as `--model`.
 
 ## A desktop shortcut
 
@@ -211,7 +226,7 @@ make test    # smoke test against your installed tmux
 
 `make lint` runs the same pinned shellcheck version (in Docker) as the GitHub Actions check that runs on every pull request. Without Docker, it falls back to your local `shellcheck`.
 
-`make test` runs `tests/smoke.sh`, which exercises opening windows, the hooks, the picker's list, `done`, `save` and `restore`. It runs on its own private tmux server, so it's safe to run while you're using `ccs`. GitHub Actions runs it on every pull request too, with Ubuntu's tmux. Different tmux versions format their output differently, and that has broken `ccs` before, so run it against any tmux version you want to support.
+`make test` runs `tests/smoke.sh`, which exercises opening windows, the hooks, the picker's list, `done`, `save`, `restore` and `restart`. It runs on its own private tmux server, so it's safe to run while you're using `ccs`. GitHub Actions runs it on every pull request too, with Ubuntu's tmux. Different tmux versions format their output differently, and that has broken `ccs` before, so run it against any tmux version you want to support.
 
 ## License
 

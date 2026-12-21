@@ -48,6 +48,51 @@ tmux kill-server; sleep 0.5
 check "restore reopens windows after the server dies" test "$(windows)" = 2
 check "restore is idempotent" bash -c "'$CCS' restore | grep -q 'nothing to restore'"
 
+# --- restart -----------------------------------------------------------------
+
+tmux kill-server; sleep 0.5
+mkdir -p "$T/bin" "$T/rhome/.claude/sessions" "$T/rhome/.claude/projects/x"
+# A stand-in claude. Not "env bash", which would name the process "bash".
+cat >"$T/bin/claude" <<'EOF'
+#!/bin/bash
+[[ "${1:-}" == --version ]] && { echo "2.0.0 (Claude Code)"; exit 0; }
+trap 'kill $!; exit "${FAKE_EXIT:-143}"' TERM
+sleep 600 & wait
+EOF
+chmod +x "$T/bin/claude"
+
+# rccs ARGS...: ccs with the stand-in claude and its own home and restore list.
+rccs() { HOME="$T/rhome" CCS_STATE_DIR="$T/rstate" CCS_CLAUDE="$T/bin/claude" "$CCS" "$@"; }
+pane_claude() { pgrep -P "$(tmux display-message -p -t "=claude:=$1" '#{pane_pid}')" -x claude; }
+meta() { # window status version
+  local pid; pid="$(pane_claude "$1")"
+  echo "{\"sessionId\":\"R-$1\",\"cwd\":\"$T/$1\",\"status\":\"$2\",\"version\":\"$3\"}" >"$T/rhome/.claude/sessions/$pid.json"
+  echo '{}' >"$T/rhome/.claude/projects/x/R-$1.jsonl"
+}
+mkdir -p "$T/old" "$T/zero" "$T/busy" "$T/new"
+for w in old busy new; do rccs -d "$T/$w" >/dev/null; done
+tmux set-environment -g FAKE_EXIT 0   # zero: claude that exits cleanly on SIGTERM
+rccs -d "$T/zero" >/dev/null
+tmux set-environment -gu FAKE_EXIT
+sleep 1
+meta old idle 1.0.0; meta zero idle 1.0.0; meta busy busy 1.0.0; meta new idle 2.0.0
+old="$(pane_claude old)"; zero="$(pane_claude zero)"; busy="$(pane_claude busy)"; new="$(pane_claude new)"
+check "restart test sessions are running" test -n "$old" -a -n "$zero" -a -n "$busy" -a -n "$new"
+before="$(tmux list-windows -t claude -F '#{window_id} #{window_name}')"
+
+out="$(rccs restart -n)"
+check "restart -n lists only idle, outdated sessions" test "$(grep -c '^would restart' <<<"$out")" = 2
+check "restart -n stops nothing" kill -0 "$old" "$zero" "$busy" "$new"
+
+rccs restart >/dev/null; sleep 1
+check "restart replaces outdated sessions" test "$(pane_claude old)" != "$old" -a "$(pane_claude zero)" != "$zero"
+check "restart resumes the same conversation" grep -q -- "--resume R-old" <<<"$(ps -o args= -p "$(pane_claude old)")"
+check "restart leaves busy and current sessions alone" test "$(pane_claude busy) $(pane_claude new)" = "$busy $new"
+check "restart keeps every window in place" test "$(tmux list-windows -t claude -F '#{window_id} #{window_name}')" = "$before"
+check "restart keeps sessions on the restore list" grep -q R-zero "$T/rstate/sessions.tsv"
+rccs restart "$new" >/dev/null; sleep 1
+check "restart PID ignores the version" test "$(pane_claude new)" != "$new"
+
 # --- missing or too-old dependencies ------------------------------------------
 
 # PATH with every directory that holds $1 replaced by a copy without it.

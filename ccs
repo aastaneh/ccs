@@ -13,6 +13,7 @@
 #   ccs save         record every open window's conversation for restore
 #   ccs orphans      list Claude processes running outside tmux
 #   ccs migrate [-n] [PID...]  move orphans into tmux, resuming their exact conversation (-n: dry run)
+#   ccs restart [-n] [-a] [PID...]  restart idle sessions on the installed Claude version (-a: all)
 #   ccs install [-n] [--bin-dir DIR]   link ccs onto PATH and add Claude Code hooks
 #   ccs uninstall [-n] [--purge]       remove the link and hooks
 #   ccs doctor       check dependencies, hooks and state
@@ -167,6 +168,12 @@ ensure_server_config() {
   esac
 }
 
+# Shell command for a window running $1. A clean quit closes the window; a crash
+# leaves a shell so you can read the error.
+window_cmd() {
+  printf '%s' "$1 || { echo; echo '[claude exited with an error- run: $1]'; exec \"\${SHELL:-bash}\"; }"
+}
+
 # create_window DIR FRESH(0|1) [CLAUDE_ARGS] [NAME] [KEY] -> prints window id
 create_window() {
   local dir="$1" fresh="$2" args="${3:-}" name key="${5:-}" cmd wid
@@ -175,8 +182,7 @@ create_window() {
   cmd="$CLAUDE_BIN"
   if [[ -n "$args" ]]; then cmd="$CLAUDE_BIN $args"
   elif [[ "$fresh" == 0 ]] && has_history "$dir"; then cmd="$CLAUDE_BIN --continue"; fi
-  # Clean quit closes the window; a crash leaves a shell so you can read the error.
-  local run="$cmd || { echo; echo '[claude exited with an error- run: $cmd]'; exec \"\${SHELL:-bash}\"; }"
+  local run; run="$(window_cmd "$cmd")"
   if has_session; then
     wid="$(tmux new-window -d -P -F '#{window_id}' -t "=$SESSION:" -n "$name" -c "$dir" "$run")"
   else
@@ -437,6 +443,71 @@ cmd_migrate() {
   done
 }
 
+# ccs restart [-n] [-a] [PID...]: quit each idle claude in the session and resume its
+# exact conversation in the same pane, so it runs the installed Claude version.
+# Sessions already on that version are skipped, unless -a or a PID asks for them.
+cmd_restart() {
+  local dry=0 all=0 pane pid id cwd status ver latest args cmd key n=0
+  while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+      -n|--dry-run) dry=1 ;;
+      -a|--all)     all=1 ;;
+      *)            die "restart: unknown option $1" ;;
+    esac; shift
+  done
+  has_session || die "no '$SESSION' session"
+  latest="$("${CLAUDE_BIN%% *}" --version 2>/dev/null | head -1)" || true; latest="${latest%% *}"
+  [[ -n "$latest" ]] || die "can't tell which version of ${CLAUDE_BIN%% *} is installed"
+
+  local -A pane_of=()
+  local panes; mapfile -t panes < <(tmux list-panes -s -t "=$SESSION" -F '#{pane_id}')
+  local pids=("$@") running=()
+  for pane in "${panes[@]}"; do
+    pid="$(window_claude_pid "$pane" || true)"
+    [[ -n "$pid" ]] && { pane_of[$pid]="$pane"; running+=("$pid"); }
+  done
+  if (( ${#pids[@]} )); then all=1; else pids=("${running[@]}"); fi
+
+  for pid in "${pids[@]}"; do
+    pane="${pane_of[$pid]:-}"
+    if [[ -z "$pane" ]]; then echo "skip $pid: not a Claude in the '$SESSION' tmux session (see: ccs orphans)"; continue; fi
+    id="$(session_field "$pid" sessionId || true)"; cwd="$(session_field "$pid" cwd || true)"
+    status="$(session_field "$pid" status || true)"; ver="$(session_field "$pid" version || true)"
+    if [[ -z "$id" || -z "$cwd" ]]; then echo "skip $pid: no session metadata"; continue; fi
+    if is_ancestor "$pid"; then echo "skip $pid: that's the session running this command ($cwd)"; continue; fi
+    if (( ! all )) && [[ "$ver" == "$latest" ]]; then echo "skip $pid: already on $latest ($cwd)"; continue; fi
+    if [[ "$status" != idle ]]; then echo "skip $pid: ${status:-unknown status} ($cwd)"; continue; fi
+    if [[ ! -d "$cwd" ]]; then echo "skip $pid: $cwd no longer exists"; continue; fi
+    # Claude never saves a conversation with no messages; start fresh in that case.
+    args=" --resume $id"
+    compgen -G "$HOME/.claude/projects/*/$id.jsonl" >/dev/null || args=""
+    n=$((n + 1))
+    if (( dry )); then echo "would restart $pid  $cwd  ${ver:-?} -> $latest ${args:- (empty conversation: fresh claude)}"; continue; fi
+
+    # Keep the pane (and so the window) if Claude's exit would close it.
+    tmux set-option -p -t "$pane" remain-on-exit on
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 30); do [[ -d "/proc/$pid" ]] || break; sleep 0.5; done
+    if [[ -d "/proc/$pid" ]]; then
+      tmux set-option -p -u -t "$pane" remain-on-exit
+      echo "skip $pid: did not exit within 15s ($cwd)"; continue
+    fi
+    cmd="$CLAUDE_BIN$args"
+    if ! tmux respawn-pane -k -t "$pane" -c "$cwd" "$(window_cmd "$cmd")"; then
+      echo "FAILED $pid: stopped but not reopened; run: cd $cwd && $cmd"; continue
+    fi
+    tmux set-option -p -u -t "$pane" remain-on-exit
+    key="$(tmux display-message -p -t "$pane" '#{@ccs_key}')"
+    if [[ -n "$key" ]]; then   # a ccs window: keep its marker and restore entry
+      tmux set-option -w -t "$pane" @ccs_state idle
+      tmux set-option -w -t "$pane" @ccs_session "$id"
+      reg_put_window "$pane"
+    fi
+    echo "restarted $pid  $cwd  ${ver:-?} -> $latest"
+  done
+  (( n )) || echo "nothing to restart"
+}
+
 # ----------------------------------------------------------- install --------
 
 CLAUDE_SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
@@ -638,12 +709,13 @@ case "${1:-}" in
   save)        need_tmux; need jq flock; cmd_save ;;
   orphans)     need jq pgrep; cmd_orphans ;;
   migrate)     need_tmux; need jq flock pgrep; shift; cmd_migrate "$@" ;;
+  restart)     need_tmux; need jq flock pgrep; shift; cmd_restart "$@" ;;
   doctor)      cmd_doctor ;;
   install)     shift; cmd_install "$@" ;;
   uninstall)   need jq; shift; cmd_uninstall "$@" ;;
   hook)        shift; cmd_hook "${1:-}" ;;
   __rows)      list_rows ;;
   __preview)   shift; cmd_preview "$@" ;;
-  -h|--help|help) sed -n '2,23p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help) sed -n '2,24p' "$SELF" | sed 's/^# \{0,1\}//' ;;
   *)           if [[ -d "$1" ]]; then need_tmux; cmd_open 0 "$1"; else die "unknown command or directory: $1"; fi ;;
 esac
