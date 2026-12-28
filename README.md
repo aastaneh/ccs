@@ -8,11 +8,12 @@ If you run Claude Code in a lot of projects at once, you end up with a dozen ter
 
 - **One tmux session called `claude`, with a window per project.** Run `ccs` in a project directory to open that project's window, or jump to it if it's already open.
 - **Status markers driven by Claude Code hooks.** Every window shows whether Claude is working (`…`), finished (`✓`) or waiting for you (`●`). These come from Claude Code's own hooks rather than from reading the screen, so they're exact.
+- **Desktop notifications, if you want them.** `ccs notify all` tells you when a session finishes or needs you, but not about the window you're looking at. Click one to jump to that window.
 - **A picker.** `ccs pick` (or `prefix + g` inside tmux) lists every session with the waiting ones first, plus its git branch, how long since it was last active, and a live preview of its output.
 - **Restore after a reboot.** Any window you didn't close on purpose comes back with `ccs restore`, resumed on the same conversation.
 - **Migration.** `ccs migrate` moves Claude sessions already running in other terminals into tmux without losing their conversations.
 
-It's a single bash script of about 500 lines on top of tmux, fzf and jq. It doesn't replace your terminal or your multiplexer.
+It's a single bash script of about 900 lines on top of tmux, fzf and jq. It doesn't replace your terminal or your multiplexer.
 
 ## Requirements
 
@@ -23,7 +24,7 @@ It's a single bash script of about 500 lines on top of tmux, fzf and jq. It does
 
 Tested with tmux 3.4, 3.5 and 3.6. It's developed on Linux, but nothing in it is Linux-specific.
 
-Each command checks for what it needs and tells you what's missing, and `ccs install` won't install the hooks without tmux, jq and flock. Run `ccs doctor` to check everything at once.
+Each command checks for what it needs and tells you what's missing, and `ccs install` won't install the hooks without tmux, jq and flock. Run `ccs doctor` to check everything at once, including notifications.
 
 ## Install
 
@@ -87,6 +88,7 @@ This removes the `ccs` hooks (keeping all your other settings and hooks, and sav
 | `ccs restart [-n] [-a] [PID...]` | Restart idle sessions that aren't on the installed Claude Code version, in place (see [Updating Claude Code](#updating-claude-code)) |
 | `ccs install [-n] [--bin-dir DIR]` | Link `ccs` onto your PATH and add the hooks (see [Install](#install)) |
 | `ccs uninstall [-n] [--purge]` | Remove the link and hooks |
+| `ccs notify [off\|waiting\|all\|status\|test]` | Turn desktop notifications on or off, see how they're sent, or send a test one (see [Notifications](#notifications)) |
 | `ccs doctor` | Check dependencies and their versions, the hooks, and the session and restore list (see [Troubleshooting](#troubleshooting)) |
 
 Inside tmux, `prefix + g` opens the picker in a popup.
@@ -98,6 +100,35 @@ Inside tmux, `prefix + g` opens the picker in a popup.
 | `●` red | Waiting for you: a permission prompt or a question | `Notification`, `PreToolUse` on `AskUserQuestion` |
 | `…` yellow | Working | `UserPromptSubmit`, `PostToolUse` |
 | `✓` green | Finished its turn | `Stop` |
+
+## Notifications
+
+```sh
+ccs notify all       # when a session finishes its turn or needs you
+ccs notify waiting   # only when it needs you: a permission prompt or a question
+ccs notify off       # the default
+ccs notify test      # send one now, to check it works
+```
+
+The setting is saved in `~/.local/state/ccs/notify` and applies to running sessions straight away. Each notification names the window and shows the start of Claude's last reply, or the permission prompt or question it's waiting on.
+
+There's no notification for the window you're looking at: a terminal attached to the `claude` session that shows that window and has focus. If you're in another window, another app, or not attached at all, you get one. tmux tracks terminal focus from version 3.3; with older versions, showing the window is enough.
+
+How they're sent depends on where you are:
+
+| Method | When | Notes |
+|---|---|---|
+| `notify-send` | Linux desktop | Click a notification to switch to its window (needs libnotify 0.7.9 or later). This switches the tmux client you used last; it can't bring the terminal window to the front |
+| `osascript` | macOS | No click action |
+| `osc9` | Over SSH | An escape code that the terminal turns into a notification on the machine you're sitting at. Works in kitty, Ghostty, WezTerm, iTerm2 and foot, among others. `osc777` is the alternative for terminals that support that one instead |
+
+`ccs` picks one automatically. To choose yourself, set `CCS_NOTIFY_VIA` to `notify-send`, `osascript`, `osc9` or `osc777`. To send notifications anywhere else, such as your phone, set `CCS_NOTIFY_CMD` to a shell command. It gets `CCS_NOTIFY_TITLE`, `CCS_NOTIFY_BODY`, `CCS_NOTIFY_STATE` (`idle` or `waiting`) and `CCS_NOTIFY_WINDOW` as environment variables:
+
+```sh
+export CCS_NOTIFY_CMD='curl -s -d "$CCS_NOTIFY_BODY" -H "Title: $CCS_NOTIFY_TITLE" ntfy.sh/my-topic'
+```
+
+Use the variables as above rather than pasting text into the command, because the body is Claude's own output. These two variables are read by the hooks, which run inside Claude, so set them in your shell profile and restart the sessions (`ccs restart -a`) to pick them up. `ccs doctor` shows which method is in use and whether it can work.
 
 ## Closing sessions and restoring them
 

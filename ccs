@@ -17,6 +17,7 @@
 #   ccs install [-n] [--bin-dir DIR]   link ccs onto PATH and add Claude Code hooks
 #   ccs uninstall [-n] [--purge]       remove the link and hooks
 #   ccs doctor       check dependencies, hooks and state
+#   ccs notify [off|waiting|all|status|test]  desktop notifications when a window needs you
 #   ccs hook STATE   internal: called by Claude Code hooks to set window status
 #
 # "Done" = the window is gone on purpose: you quit Claude (/exit, Ctrl-D), pressed
@@ -42,13 +43,14 @@ need() {
 }
 
 TMUX_MIN_MAJOR=3 TMUX_MIN_MINOR=2
-# True if tmux is new enough, or its version can't be parsed (e.g. a dev build).
-tmux_version_ok() {
+# tmux_at_least MAJOR MINOR: true if tmux is that version or later, or its
+# version can't be parsed (e.g. a dev build).
+tmux_at_least() {
   local v; v="$(tmux -V 2>/dev/null)"; v="${v#tmux }"; v="${v#next-}"
   [[ "$v" =~ ^([0-9]+)\.([0-9]+) ]] || return 0
-  (( BASH_REMATCH[1] > TMUX_MIN_MAJOR ||
-     (BASH_REMATCH[1] == TMUX_MIN_MAJOR && BASH_REMATCH[2] >= TMUX_MIN_MINOR) ))
+  (( BASH_REMATCH[1] > $1 || (BASH_REMATCH[1] == $1 && BASH_REMATCH[2] >= $2) ))
 }
+tmux_version_ok() { tmux_at_least "$TMUX_MIN_MAJOR" "$TMUX_MIN_MINOR"; }
 
 need_tmux() {
   need tmux
@@ -298,26 +300,190 @@ cmd_done() {
   return 0
 }
 
+# ----------------------------------------------------------- notifications ---
+
+# How much to notify about: off | waiting | all. Set with `ccs notify LEVEL`;
+# until then $CCS_NOTIFY, or off.
+NOTIFY_FILE="$STATE_DIR/notify"
+notify_level() {
+  local l=""
+  [[ -r "$NOTIFY_FILE" ]] && { read -r l <"$NOTIFY_FILE" || true; }
+  printf '%s' "${l:-${CCS_NOTIFY:-off}}"
+}
+
+# notify_wanted STATE: true if the level asks for a notification on STATE.
+notify_wanted() {
+  case "$1:$(notify_level)" in
+    waiting:waiting|waiting:all|idle:all) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# How notifications are delivered: cmd ($CCS_NOTIFY_CMD), notify-send, osascript,
+# osc9 or osc777 (escape codes the terminal turns into a notification). auto
+# picks the escape codes over SSH, where a popup would land on the wrong machine.
+notify_via() {
+  if [[ -n "${CCS_NOTIFY_CMD:-}" ]]; then echo cmd; return; fi
+  case "${CCS_NOTIFY_VIA:-auto}" in
+    auto)
+      if [[ -n "${SSH_CONNECTION:-}${SSH_TTY:-}" ]]; then echo osc9
+      elif command -v notify-send >/dev/null; then echo notify-send
+      elif command -v osascript >/dev/null; then echo osascript
+      else echo osc9; fi ;;
+    *) echo "$CCS_NOTIFY_VIA" ;;
+  esac
+}
+
+# notify_clean TEXT MAX: one line, no control characters, at most MAX characters.
+notify_clean() {
+  jq -rn --arg s "$1" --argjson n "$2" \
+    '$s | gsub("[[:cntrl:]]"; " ") | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "")
+     | if length > $n then .[0:$n - 1] + "…" else . end'
+}
+
+# Text of Claude's last reply in a transcript, for Claude Code versions that
+# don't pass it to the Stop hook.
+last_reply() {
+  [[ -f "$1" ]] || return 0
+  tail -n 100 "$1" |
+    jq -cR 'fromjson? | select(.type == "assistant")
+            | [.message.content[]? | select(.type == "text") | .text] | join(" ") | select(. != "")' 2>/dev/null |
+    tail -n 1 | jq -r '.' 2>/dev/null || true
+}
+
+# True if someone is looking at window $1: a client attached to the session shows
+# it and its terminal has focus. tmux before 3.3 doesn't track focus, so there
+# showing it is enough.
+window_watched() {
+  local w flags focus=1
+  tmux_at_least 3 3 || focus=0
+  while IFS=$'\x1f' read -r w flags; do
+    [[ "$w" == "$1" ]] || continue
+    (( focus )) || return 0
+    [[ ",$flags," == *,focused,* ]] && return 0
+  done < <(tmux list-clients -t "=$SESSION" -F "$(tfmt '#{window_id}' '#{client_flags}')" 2>/dev/null | tsplit)
+  return 1
+}
+
+# The most recently used client: of session $1, or of any session.
+newest_client() {
+  local f="$2"
+  if [[ -n "$1" ]]; then tmux list-clients -t "=$1" -F "#{client_activity} $f" 2>/dev/null
+  else tmux list-clients -F "#{client_activity} $f" 2>/dev/null; fi | sort -rn | head -n 1 | cut -d' ' -f2-
+}
+
+# True if notify-send can wait for a click (libnotify 0.7.9 or later).
+notify_clickable() { grep -q -- '--action' < <(notify-send --help 2>&1); }
+
+# notify_desktop WID KEY TITLE BODY: notify-send. Clicking the notification
+# switches the most recently used tmux client to the window.
+notify_desktop() {
+  local wid="$1" tag="ccs-$2" title="$3" body action client
+  body="$(sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' <<<"$4")"   # some servers read the body as markup
+  if [[ -z "$wid" ]] || ! notify_clickable; then
+    notify-send -a ccs "$title" "$body"; return
+  fi
+  # A newer notification for this window replaces the one still waiting for a click.
+  pkill -f -- "x-dunst-stack-tag:$tag " 2>/dev/null || true
+  local wait=(); command -v timeout >/dev/null && wait=(timeout 30m)
+  action="$(${wait[@]+"${wait[@]}"} notify-send -a ccs -A default=Open \
+              -h "string:x-canonical-private-synchronous:$tag" -h "string:x-dunst-stack-tag:$tag" \
+              "$title" "$body" 2>/dev/null)" || true
+  [[ "$action" == default ]] || return 0
+  tmux select-window -t "$wid" 2>/dev/null || return 0
+  client="$(newest_client "" '#{client_name}')"
+  [[ -z "$client" ]] || tmux switch-client -c "$client" -t "$wid" 2>/dev/null || true
+}
+
+# notify_send WID KEY NAME STATE BODY: deliver one notification. WID may be empty
+# (a test), which means nothing to switch to on click.
+notify_send() {
+  local wid="$1" key="$2" name="$3" state="$4" body title via tty
+  case "$state" in waiting) title="$name needs you" ;; *) title="$name finished" ;; esac
+  title="$(notify_clean "$title" 60)"; body="$(notify_clean "$5" 200)"
+  via="$(notify_via)"
+  case "$via" in
+    cmd)
+      CCS_NOTIFY_TITLE="$title" CCS_NOTIFY_BODY="$body" CCS_NOTIFY_STATE="$state" CCS_NOTIFY_WINDOW="$name" \
+        sh -c "$CCS_NOTIFY_CMD" ;;
+    notify-send)
+      notify_desktop "$wid" "$key" "$title" "$body" ;;
+    osascript)
+      osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' \
+        "$title" "$body" ;;
+    osc9|osc777)
+      # Straight to the terminal of the client you used last, around tmux.
+      tty="$(newest_client "$SESSION" '#{client_tty}')"
+      [[ -n "$tty" && -w "$tty" ]] || return 0
+      if [[ "$via" == osc9 ]]; then printf '\e]9;%s\a' "$title: $body" >"$tty"
+      else printf '\e]777;notify;%s;%s\a' "${title//;/,}" "$body" >"$tty"; fi ;;
+    *) echo "ccs: unknown CCS_NOTIFY_VIA: $via (use auto, notify-send, osascript, osc9 or osc777)" >&2; return 1 ;;
+  esac
+}
+
+# ccs __notify WID KEY NAME STATE BODY TRANSCRIPT: started in the background by
+# the hook, so it can take its time.
+cmd_notify_bg() {
+  local wid="$1" body="$5"
+  window_watched "$wid" && return 0
+  [[ -n "$body" ]] || body="$(last_reply "$6")"
+  notify_send "$wid" "$2" "$3" "$4" "$body"
+}
+
+# ccs notify [off|waiting|all|status|test]
+cmd_notify() {
+  case "${1:-status}" in
+    off|waiting|all)
+      mkdir -p "$STATE_DIR"; printf '%s\n' "$1" >"$NOTIFY_FILE"
+      case "$1" in
+        off)     echo "notifications off" ;;
+        waiting) echo "notifications on when a window is waiting for you, via $(notify_via)" ;;
+        all)     echo "notifications on when a window is waiting for you or has finished, via $(notify_via)" ;;
+      esac ;;
+    status)
+      echo "level  $(notify_level)"
+      echo "via    $(notify_via)" ;;
+    test)
+      notify_send "" "" "ccs" idle "This is a test notification from ccs (via $(notify_via))" &&
+        echo "sent a test notification via $(notify_via)" ;;
+    *) die "usage: ccs notify [off|waiting|all|status|test]" ;;
+  esac
+}
+
 # Called from Claude Code hooks. Must be fast and never fail loudly.
 # STATE: running | waiting | idle | clear | - (leave status alone)
 cmd_hook() {
-  local state="${1:-}" input sid="" event="" reason="" key path cur
+  local state="${1:-}" input sid="" event="" reason="" body="" transcript="" key path cur prev wid wname
   input="$(cat 2>/dev/null || true)"
   [[ -n "${CCS_DEBUG_LOG:-}" ]] && printf '%s %s %s\n' "$(date +%T)" "$state" "$input" >>"$CCS_DEBUG_LOG"
   [[ -n "${TMUX_PANE:-}" ]] || exit 0
-  IFS=$'\x1f' read -r path key cur < <(tmux display-message -p -t "$TMUX_PANE" \
-    "$(tfmt '#{@ccs_path}' '#{@ccs_key}' '#{@ccs_session}')" 2>/dev/null | tsplit) || exit 0
+  IFS=$'\x1f' read -r path key cur prev wid wname < <(tmux display-message -p -t "$TMUX_PANE" \
+    "$(tfmt '#{@ccs_path}' '#{@ccs_key}' '#{@ccs_session}' '#{@ccs_state}' '#{window_id}' '#{window_name}')" 2>/dev/null | tsplit) || exit 0
   [[ -n "$path" ]] || exit 0    # not a ccs window
   if [[ -z "$key" ]]; then key="$(new_key)"; tmux set-option -w -t "$TMUX_PANE" @ccs_key "$key" 2>/dev/null || true; fi
 
-  IFS=$'\x1f' read -r sid event reason < <(jq -r \
-    '[.session_id // "", .hook_event_name // "", .reason // ""] | join("\u001f")' <<<"$input" 2>/dev/null) || true
+  # body: what a notification would say (Claude's last reply, the permission
+  # prompt, or the question asked), cleaned so it fits in one field.
+  IFS=$'\x1f' read -r sid event reason transcript body < <(jq -r \
+    '[.session_id // "", .hook_event_name // "", .reason // "", .transcript_path // "",
+      (.last_assistant_message // .message // .tool_input.questions[0].question? // "" | tostring | .[0:600])]
+     | map(gsub("[[:cntrl:]]"; " ")) | join("\u001f")' <<<"$input" 2>/dev/null) || true
 
   case "$state" in
     clear) tmux set-option -w -u -t "$TMUX_PANE" @ccs_state 2>/dev/null || true ;;
     -|"")  ;;
     *)     tmux set-option -w -t "$TMUX_PANE" @ccs_state "$state" 2>/dev/null || true ;;
   esac
+
+  # Notify on the change into idle or waiting, not on every repeat of it.
+  if [[ "$state" != "$prev" ]] && notify_wanted "$state"; then
+    # In its own session, so it outlives this hook and anything Claude cleans up after it.
+    if command -v setsid >/dev/null; then
+      setsid "$SELF" __notify "$wid" "$key" "$wname" "$state" "$body" "$transcript" </dev/null >/dev/null 2>&1 &
+    else
+      "$SELF" __notify "$wid" "$key" "$wname" "$state" "$body" "$transcript" </dev/null >/dev/null 2>&1 &
+    fi
+  fi
 
   if [[ "$event" == SessionEnd ]]; then
     # Only a deliberate quit means "done". Reboots/kills arrive as other reasons.
@@ -692,6 +858,24 @@ cmd_doctor() {
   if [[ -s "$REG" ]]; then ok "restore list: $REG ($(wc -l <"$REG" | tr -d ' ') windows)"
   else note "restore list is empty ($REG)"; fi
 
+  echo "notifications"
+  local level via; level="$(notify_level)"; via="$(notify_via)"
+  if [[ "$level" == off ]]; then note "off (turn on with: ccs notify all, or ccs notify waiting)"
+  else
+    case "$level" in waiting|all) ok "level: $level" ;; *) bad "level: $level, which isn't off, waiting or all (run: ccs notify all)" ;; esac
+    case "$via" in
+      cmd)         ok "via CCS_NOTIFY_CMD: $CCS_NOTIFY_CMD" ;;
+      notify-send) if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && ! -S "/run/user/$(id -u)/bus" ]]; then
+                     bad "via notify-send, but there's no D-Bus session bus here for it to reach your desktop"
+                   elif notify_clickable; then ok "via notify-send (click to switch to the window)"
+                   else ok "via notify-send (too old for click to switch; needs libnotify 0.7.9 or later)"; fi ;;
+      osascript)   ok "via osascript" ;;
+      osc9|osc777) ok "via $via escape codes (needs a terminal that supports them, such as kitty, Ghostty, WezTerm, iTerm2 or foot)" ;;
+      *)           bad "CCS_NOTIFY_VIA is $via; use auto, notify-send, osascript, osc9 or osc777" ;;
+    esac
+    [[ "$via" != notify-send ]] || command -v notify-send >/dev/null || bad "notify-send not found (it's in libnotify)"
+  fi
+
   echo
   if (( problems )); then echo "$problems problem(s) found"; return 1; fi
   echo "everything looks good"
@@ -714,8 +898,10 @@ case "${1:-}" in
   install)     shift; cmd_install "$@" ;;
   uninstall)   need jq; shift; cmd_uninstall "$@" ;;
   hook)        shift; cmd_hook "${1:-}" ;;
+  notify)      shift; [[ "${1:-}" =~ ^(test|all|waiting)$ ]] && need jq; cmd_notify "$@" ;;
+  __notify)    shift; cmd_notify_bg "$@" ;;
   __rows)      list_rows ;;
   __preview)   shift; cmd_preview "$@" ;;
-  -h|--help|help) sed -n '2,24p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help) sed -n '2,25p' "$SELF" | sed 's/^# \{0,1\}//' ;;
   *)           if [[ -d "$1" ]]; then need_tmux; cmd_open 0 "$1"; else die "unknown command or directory: $1"; fi ;;
 esac

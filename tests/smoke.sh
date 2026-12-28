@@ -8,7 +8,10 @@ CCS="${1:-$(dirname "$0")/../ccs}"
 CCS="$(cd "$(dirname "$CCS")" && pwd)/$(basename "$CCS")"
 T="$(mktemp -d)"
 export TMUX_TMPDIR="$T" CCS_STATE_DIR="$T/state" CCS_CLAUDE="sleep 600 #"
-unset TMUX TMUX_PANE
+unset TMUX TMUX_PANE CCS_NOTIFY CCS_NOTIFY_VIA SSH_CONNECTION SSH_TTY
+# Notifications go to a file instead of the desktop.
+# shellcheck disable=SC2016  # expanded by the shell ccs runs it in
+export CCS_NOTIFY_CMD='printf "%s|%s|%s\n" "$CCS_NOTIFY_STATE" "$CCS_NOTIFY_TITLE" "$CCS_NOTIFY_BODY" >>"$CCS_STATE_DIR/notes"'
 trap 'tmux kill-server 2>/dev/null; rm -rf "$T"' EXIT
 
 fails=0
@@ -47,6 +50,44 @@ tmux kill-server; sleep 0.5
 "$CCS" restore >/dev/null
 check "restore reopens windows after the server dies" test "$(windows)" = 2
 check "restore is idempotent" bash -c "'$CCS' restore | grep -q 'nothing to restore'"
+
+# --- notifications -------------------------------------------------------------
+
+# hook_a STATE JSON: run the hook in window a as Claude Code would.
+hook_a() {
+  TMUX="$(tmux display-message -p '#{socket_path}'),0,0" \
+    TMUX_PANE="$(tmux list-panes -t '=claude:=a' -F '#{pane_id}')" "$CCS" hook "$1" <<<"$2"
+}
+notes() { cat "$CCS_STATE_DIR/notes" 2>/dev/null; }
+# wait_notes N: wait up to 3s for N notifications (they're sent in the background).
+wait_notes() { local _; for _ in $(seq 30); do [[ "$(notes | wc -l)" -ge "$1" ]] && return 0; sleep 0.1; done; return 1; }
+
+hook_a running '{}'; hook_a idle '{"hook_event_name":"Stop","last_assistant_message":"hi"}'; sleep 0.5
+check "no notifications until turned on" test -z "$(notes)"
+
+"$CCS" notify all >/dev/null
+hook_a running '{}'
+hook_a idle '{"hook_event_name":"Stop","last_assistant_message":"All done.\n\nTests \u001b[31mpass."}'
+wait_notes 1
+check "notifies when a turn finishes" test "$(notes)" = 'idle|a finished|All done. Tests [31mpass.'
+hook_a idle '{"hook_event_name":"Stop"}'; sleep 0.5
+check "notifies once per change of state" test "$(notes | wc -l)" = 1
+
+hook_a running '{}'
+hook_a waiting '{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash"}'
+wait_notes 2
+check "notifies when waiting for you" test "$(notes | tail -1)" = 'waiting|a needs you|Claude needs your permission to use Bash'
+
+hook_a running '{}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"from the transcript"}]}}' 'not json' >"$T/transcript.jsonl"
+hook_a idle "{\"hook_event_name\":\"Stop\",\"transcript_path\":\"$T/transcript.jsonl\"}"
+wait_notes 3
+check "falls back to the transcript for the last reply" test "$(notes | tail -1)" = 'idle|a finished|from the transcript'
+
+"$CCS" notify waiting >/dev/null
+hook_a running '{}'; hook_a idle '{"hook_event_name":"Stop","last_assistant_message":"x"}'; sleep 0.5
+check "notify waiting skips finished turns" test "$(notes | wc -l)" = 3
+"$CCS" notify off >/dev/null
 
 # --- restart -----------------------------------------------------------------
 
